@@ -57,6 +57,7 @@ from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Collapsible, Input, Markdown, OptionList, Static
@@ -732,10 +733,15 @@ class LocalChatApp(App):
 
     # ---- header / polling -------------------------------------------------
     async def _poll(self) -> None:
-        self._apply_snapshot(await asyncio.to_thread(server_snapshot))
+        snap = await asyncio.to_thread(server_snapshot)
+        if not self.is_running:  # app was torn down while the thread ran
+            return
+        self._apply_snapshot(snap)
         loaded = self.snap["loaded"]
         if self.snap["state"] in ("ready", "busy") and loaded != self._ctx_for:
             n = await asyncio.to_thread(server_ctx)
+            if not self.is_running:
+                return
             if n:
                 self.n_ctx, self._ctx_for = n, loaded
                 self._render_header()
@@ -781,7 +787,10 @@ class LocalChatApp(App):
         else:
             t.append(f"{_k(self.ctx_used)}/?", style="bold #94a3b8")
         self.header_plain = t.plain
-        self.query_one("#header", Static).update(t)
+        try:
+            self.query_one("#header", Static).update(t)
+        except NoMatches:  # a poll/callback raced app teardown: the widget is already gone
+            pass
 
     def _status(self, msg: str = "") -> None:
         self.query_one("#status", Static).update(Text(msg))
