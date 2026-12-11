@@ -926,7 +926,7 @@ def cmd_spawn(args: argparse.Namespace) -> None:
 
     budget = resolve_budget_arg(args, cfg)
     max_relays = args.max_relays if args.max_relays is not None else int(cfg.get("default_max_relays", 3))
-    model = args.model or cfg.get("default_worker_model")  # workers default to Sonnet; --model overrides
+    model = args.model or cfg.get("default_worker_model")  # default from repos.json (Opus); --model overrides
 
     task_rec = {
         "task_id": task_id,

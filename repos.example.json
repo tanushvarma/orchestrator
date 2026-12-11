@@ -3,7 +3,7 @@
   "context_warn_tokens": 80000,
   "context_window_tokens": 1000000,
   "default_max_relays": 3,
-  "default_worker_model": "claude-sonnet-5-5",
+  "default_worker_model": "claude-opus-5-5",
   "model_context_windows": {
     "claude-opus-5-5": 1000000,
     "claude-sonnet-5-5": 1000000,
