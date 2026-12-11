@@ -27,7 +27,7 @@ A Codex (and, for high-risk / AI-ML / architecture diffs, Cursor) Worker Session
 
 # Focus Loop
 
-Personal focus timer shown in devmux's tmux status bar, logged to the Obsidian daily note.
+Personal focus timer shown in devmux's tmux status bar, appended to a daily Markdown note in `$FOCUS_NOTES_DIR` (default `~/Notes`).
 
 ## Pomodoro
 One timed focus period with a stated Intent (default 50 minutes). It ends either Completed or Abandoned.

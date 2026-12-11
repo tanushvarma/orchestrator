@@ -463,21 +463,21 @@ def load_config(env=os.environ) -> dict:
         cfg.update(tomllib.loads(path.read_text()))
     except (OSError, ValueError):
         pass
-    if env.get("FOCUS_VAULT"):
-        cfg["vault"] = env["FOCUS_VAULT"]
+    notes = env.get("FOCUS_NOTES_DIR") or env.get("FOCUS_VAULT")
+    if notes:
+        cfg["vault"] = notes
     return cfg
 
 
 def resolve_vault(cfg: dict, home=None) -> Path | None:
     if cfg.get("vault"):
         return Path(os.path.expanduser(cfg["vault"]))
-    import glob
-    home = str(home or os.path.expanduser("~"))
-    hits = sorted(glob.glob(os.path.join(glob.escape(home), "Library/CloudStorage/GoogleDrive-*/My Drive/Obsidian (1)")))
-    return Path(hits[0]) if hits else None
+    home = Path(home or os.path.expanduser("~"))
+    default = home / "Notes"
+    return default if default.is_dir() else None
 
 
-# --------------------------------------------------------------------------- Obsidian (append-only)
+# --------------------------------------------------------------------------- Notes (append-only)
 def append_focus_line(vault, day: str, line: str) -> None:
     path = Path(vault) / f"{day}.md"
     if not Path(vault).is_dir():
@@ -522,7 +522,7 @@ def _popen(cmd):
 
 
 class SysAdapter:
-    """tmux, spotify_player, osascript, git, agentboard, Obsidian. Every call is best-effort."""
+    """tmux, spotify_player, osascript, git, agentboard, notes dir. Every call is best-effort."""
 
     def __init__(self, cfg, run=_run, popen=_popen, self_path=None, which=None):
         import shutil

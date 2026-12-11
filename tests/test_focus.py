@@ -539,8 +539,8 @@ def test_obsidian_handles_missing_trailing_newline_and_is_idempotent(tmp_path):
     assert note.read_text() == "## Focus\n- first\n- second\n"
 
 
-def test_vault_resolution_glob_and_override(tmp_path):
-    v = tmp_path / "Library/CloudStorage/GoogleDrive-me@x.com/My Drive/Obsidian (1)"
+def test_vault_resolution_default_and_override(tmp_path):
+    v = tmp_path / "Notes"
     v.mkdir(parents=True)
     assert fc.resolve_vault({"vault": ""}, home=tmp_path) == v
     assert fc.resolve_vault({"vault": str(tmp_path)}, home=tmp_path) == tmp_path
@@ -555,6 +555,8 @@ def test_config_defaults_file_and_env_override(tmp_path):
     assert cfg["playlist"] == "spotify:playlist:zzz" and cfg["focus_minutes"] == 30
     assert cfg["vault"] == "/tmp/v" and cfg["break_minutes"] == 10
     assert fc.state_dir(env) == tmp_path / "st"
+    env["FOCUS_NOTES_DIR"] = "/tmp/n"
+    assert fc.load_config(env)["vault"] == "/tmp/n"
 
 
 class Recorder:
