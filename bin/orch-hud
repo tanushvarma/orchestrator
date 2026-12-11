@@ -1023,7 +1023,7 @@ def _shorten_paths_to_basenames(text: str) -> str:
 
     # Absolute paths (/Users/..., /tmp/..., ~/...)
     text = re.sub(r"(?<![A-Za-z0-9_:/])(?:/Users/|/tmp/|/var/|/opt/|/etc/|~/)[A-Za-z0-9._\-/]+", _repl, text)
-    # Multi-segment relative file paths with a file extension (e.g. src/casmi26/cli.py)
+    # Multi-segment relative file paths with a file extension (e.g. src/kaggle-comp/cli.py)
     text = re.sub(r"(?<![A-Za-z0-9_:/])(?:[A-Za-z0-9._\-]+/)+[A-Za-z0-9._\-]+\.[A-Za-z0-9]{1,8}\b", _repl, text)
     return text
 

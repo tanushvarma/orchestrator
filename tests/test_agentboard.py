@@ -115,7 +115,7 @@ def codex_path(cx, t):
 
 
 def test_labels(tmp_path):
-    led = {"t-1": {"task_id": "t-1", "repo": "casmi", "session_id": "sess-w"}}
+    led = {"t-1": {"task_id": "t-1", "repo": "kaggle-comp", "session_id": "sess-w"}}
     b, cr, cx = mk(tmp_path, ledger={"tasks": led})
     write(cr / "p" / "sess-w.jsonl", aline("a", "a", NOW - 5, cwd="/r"))
     write(cr / "p" / "s2.jsonl", aline("b", "b", NOW - 6, cwd="/r/.worktrees/feat-x/sub"))
