@@ -544,7 +544,8 @@ def test_app_header_follows_external_model_change(local, registry):
             await _type(pilot, "hi")
             await pilot.press("enter")
             await _until(pilot, lambda: app.history and not app.busy)
-            assert "model a" in app.header_plain and "server ready" in app.header_plain
+            # the header shows the polled server state, which lags app.busy by up to one poll
+            await _until(pilot, lambda: "model a" in app.header_plain and "server ready" in app.header_plain)
             _loaded("b")  # the orchestrator swapped the model
             await _until(pilot, lambda: app.model == "b")
             await _until(pilot, lambda: "model b" in app.header_plain)
