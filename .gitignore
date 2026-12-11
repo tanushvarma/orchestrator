@@ -1,0 +1,11 @@
+handoff/
+state/logs/
+state/handoffs/
+.DS_Store
+__pycache__/
+state/local/
+
+# Machine-local config and live state (see repos.example.json)
+state/
+repos.json
+*.pyc

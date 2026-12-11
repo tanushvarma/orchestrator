@@ -1,0 +1,1535 @@
+#!/usr/bin/env python3
+"""Local-first multi-repo orchestrator CLI for managing isolated worktrees and Claude Code workers."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable
+
+HUB_DIR = Path(__file__).resolve().parent.parent
+REPOS_FILE = HUB_DIR / "repos.json"
+STATE_DIR = HUB_DIR / "state"
+LOGS_DIR = STATE_DIR / "logs"
+HANDOFFS_DIR = STATE_DIR / "handoffs"
+LEDGER_FILE = STATE_DIR / "ledger.json"
+MODEL_WINDOWS_FILE = STATE_DIR / "model_windows.json"
+
+# Absolute context policy, independent of the model's real window.
+DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000
+DEFAULT_CONTEXT_WARN_TOKENS = 80_000
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def load_config() -> dict:
+    if not REPOS_FILE.exists():
+        sys.exit(f"Missing {REPOS_FILE}: copy repos.example.json to repos.json and edit it")
+    return json.loads(REPOS_FILE.read_text())
+
+
+def load_ledger() -> dict:
+    if not LEDGER_FILE.exists():
+        return {"tasks": {}}
+    return json.loads(LEDGER_FILE.read_text())
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_name = tmp_f.name
+            tmp_f.write(json.dumps(data, indent=2) + "\n")
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def save_ledger(ledger: dict) -> None:
+    _atomic_write_json(LEDGER_FILE, ledger)
+
+
+def load_model_windows() -> dict[str, int]:
+    if not MODEL_WINDOWS_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(MODEL_WINDOWS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(k): int(v)
+            for k, v in raw.items()
+            if isinstance(v, (int, float)) and int(v) > 0
+        }
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def save_model_windows(windows: dict[str, int]) -> None:
+    _atomic_write_json(MODEL_WINDOWS_FILE, windows)
+
+
+def record_observed_model_windows(payload: dict) -> dict[str, int]:
+    model_usage = payload.get("modelUsage")
+    if not isinstance(model_usage, dict):
+        return {}
+    observed: dict[str, int] = {}
+    for model_name, info in model_usage.items():
+        if not isinstance(info, dict):
+            continue
+        cw = info.get("contextWindow")
+        if cw is None:
+            cw = info.get("context_window")
+        if isinstance(cw, (int, float)) and int(cw) > 0:
+            observed[str(model_name)] = int(cw)
+    if observed:
+        existing = load_model_windows()
+        changed = False
+        for k, v in observed.items():
+            if existing.get(k) != v:
+                existing[k] = v
+                changed = True
+        if changed:
+            save_model_windows(existing)
+    return observed
+
+
+def resolve_context_window(model: str | None, cfg: dict, observed_window: int | None = None) -> int:
+    if observed_window is not None and int(observed_window) > 0:
+        return int(observed_window)
+
+    if model:
+        model_norm = model.strip()
+        model_low = model_norm.lower()
+        combined: dict[str, int] = {}
+        for k, v in load_model_windows().items():
+            if isinstance(v, (int, float)) and int(v) > 0:
+                combined[str(k).strip().lower()] = int(v)
+        for k, v in (cfg.get("model_context_windows") or {}).items():
+            if isinstance(v, (int, float)) and int(v) > 0:
+                combined[str(k).strip().lower()] = int(v)
+
+        if model_low in combined:
+            return combined[model_low]
+
+        best_prefix = ""
+        best_val: int | None = None
+        for prefix, val in combined.items():
+            if model_low.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_val = val
+        if best_val is not None:
+            return best_val
+
+        if "[1m]" in model_low:
+            return 1000000
+
+    return int(cfg.get("context_window_tokens", 200000))
+
+
+def default_context_budget(cfg: dict) -> int:
+    val = cfg.get("context_budget_tokens")
+    if isinstance(val, (int, float)) and int(val) > 0:
+        return int(val)
+    return DEFAULT_CONTEXT_BUDGET_TOKENS
+
+
+def task_context_budget(task: dict, cfg: dict) -> int:
+    """Budget for a ledger record. Legacy records only carry max_context_pct
+    (a window-relative value that no longer applies), so fall back to the
+    repos.json default."""
+    val = task.get("context_budget_tokens")
+    if isinstance(val, (int, float)) and int(val) > 0:
+        return int(val)
+    return default_context_budget(cfg)
+
+
+def context_over_budget(tokens: int, budget_tokens: int) -> bool:
+    return budget_tokens > 0 and tokens >= budget_tokens
+
+
+def extract_assistant_context_tokens(obj: dict) -> tuple[int, str | None]:
+    if obj.get("type") != "assistant":
+        return 0, None
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        return 0, None
+    model_name = msg.get("model")
+    if model_name == "<synthetic>":
+        return 0, None
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return 0, str(model_name) if model_name else None
+    tokens = (
+        int(usage.get("input_tokens", 0) or 0)
+        + int(usage.get("cache_creation_input_tokens", 0) or 0)
+        + int(usage.get("cache_read_input_tokens", 0) or 0)
+    )
+    return tokens, str(model_name) if model_name else None
+
+
+def run(cmd: list[str], cwd: Path | None = None, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=capture,
+        check=check,
+    )
+
+
+def resolve_repo(cfg: dict, alias: str) -> tuple[dict, Path]:
+    repos = cfg.get("repos", {})
+    if alias not in repos:
+        sys.exit(f"Unknown repo '{alias}'. Registered: {', '.join(repos.keys())}")
+    repo = repos[alias]
+    real_path = Path(os.path.realpath(repo["path"]))
+    if not real_path.exists():
+        sys.exit(f"Repo path does not exist: {real_path}")
+    return repo, real_path
+
+
+def ensure_worktree_excluded(repo_path: Path) -> None:
+    res = run(["git", "rev-parse", "--git-common-dir"], cwd=repo_path, check=False)
+    if res.returncode != 0:
+        return
+    common_dir = Path(res.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = (repo_path / common_dir).resolve()
+    exclude_file = common_dir / "info" / "exclude"
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_file.read_text() if exclude_file.exists() else ""
+    if ".worktrees/" not in existing.splitlines():
+        with exclude_file.open("a") as f:
+            if existing and not existing.endswith("\n"):
+                f.write("\n")
+            f.write(".worktrees/\n")
+
+
+def read_text_or_file(val: str) -> str:
+    if val.startswith("@"):
+        p = Path(val[1:]).expanduser()
+        return p.read_text()
+    return val
+
+
+def parse_claude_json(stdout: str) -> dict:
+    stdout = stdout.strip()
+    if not stdout:
+        return {}
+    try:
+        data = json.loads(stdout)
+        if isinstance(data, list) and data:
+            for item in reversed(data):
+                if isinstance(item, dict) and item.get("type") == "result":
+                    return item
+            return data[-1] if isinstance(data[-1], dict) else {}
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        fallback: dict | None = None
+        for line in reversed(stdout.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    if obj.get("type") == "result":
+                        return obj
+                    if fallback is None and ("result" in obj or "session_id" in obj):
+                        fallback = obj
+            except json.JSONDecodeError:
+                continue
+        if fallback is not None:
+            return fallback
+        return {"result": stdout, "is_error": False}
+
+
+def _find_moshi_hook() -> str | None:
+    found = shutil.which("moshi-hook")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "moshi-hook"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _moshi_job_start(repo: str, title: str) -> str | None:
+    moshi_bin = _find_moshi_hook()
+    if not moshi_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [moshi_bin, "job", "start", "--source", "orch", "--label", repo or "orch", title],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            job_id = proc.stdout.strip()
+            return job_id or None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _moshi_job_end(job_id: str | None, is_error: bool, message: str) -> None:
+    if not job_id:
+        return
+    moshi_bin = _find_moshi_hook()
+    if not moshi_bin:
+        return
+    cmd = [moshi_bin, "job", "end", job_id]
+    if is_error:
+        cmd.append("--error")
+    if message:
+        cmd.extend(["--message", message])
+    try:
+        subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _ensure_worker_tmux_window(task_id: str, live_log: Path) -> None:
+    """Ensure the worker's live log file exists for `orch hud` to tail (no per-worker tmux windows)."""
+    try:
+        live_log.parent.mkdir(parents=True, exist_ok=True)
+        live_log.touch(exist_ok=True)
+    except OSError:
+        return
+
+
+def _close_worker_tmux_window(task_id: str) -> None:
+    """No-op: per-worker tmux windows were retired in favor of the unified `orch hud` dashboard."""
+    return
+
+
+def _format_stream_event(obj: dict) -> list[str]:
+    lines: list[str] = []
+    ev_type = obj.get("type")
+    if ev_type == "assistant":
+        content = (obj.get("message") or {}).get("content") or []
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text":
+                    text = str(block.get("text") or "").strip()
+                    if text:
+                        lines.append(text)
+                elif btype == "tool_use":
+                    name = str(block.get("name") or "tool")
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    target = ""
+                    for key in ("file_path", "path", "command", "pattern", "query", "url", "description"):
+                        val = inp.get(key)
+                        if val:
+                            target = str(val).replace("\n", " ").strip()[:120]
+                            break
+                    lines.append(f"[tool] {name}: {target}" if target else f"[tool] {name}")
+    elif ev_type == "result":
+        is_err = bool(obj.get("is_error"))
+        subtype = str(obj.get("subtype") or ("error" if is_err else "success"))
+        cost = obj.get("total_cost_usd")
+        cost_part = f" | ${float(cost):.4f}" if cost is not None else ""
+        lines.append(f"[result] {subtype}{cost_part}")
+    return lines
+
+
+def extract_context_tokens(payload: dict) -> int:
+    usage = payload.get("usage") or {}
+    if isinstance(usage, dict) and any(k in usage for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
+        return (
+            int(usage.get("input_tokens", 0) or 0)
+            + int(usage.get("cache_creation_input_tokens", 0) or 0)
+            + int(usage.get("cache_read_input_tokens", 0) or 0)
+        )
+    model_usage = payload.get("modelUsage") or {}
+    if isinstance(model_usage, dict):
+        total = 0
+        for m in model_usage.values():
+            if isinstance(m, dict):
+                total += (
+                    int(m.get("inputTokens", 0) or 0)
+                    + int(m.get("cacheCreationInputTokens", 0) or 0)
+                    + int(m.get("cacheReadInputTokens", 0) or 0)
+                )
+        if total:
+            return total
+    return 0
+
+
+def run_claude_worker(
+    worktree: Path,
+    prompt: str,
+    task_id: str,
+    turn: int,
+    repo: str = "",
+    ctx_window: int = 200000,
+    context_budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
+    cfg: dict | None = None,
+    resume_session_id: str | None = None,
+    agent: str | None = None,
+    model: str | None = None,
+    allowed_tools: str | None = None,
+    on_live_update: Callable[[dict], None] | None = None,
+) -> dict:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    claude_bin = os.environ.get("ORCH_CLAUDE_BIN") or "claude"
+    worker_tools = os.environ.get("ORCH_WORKER_TOOLS") or "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch"
+    cmd = [
+        claude_bin,
+        "-p",
+        prompt,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-mode",
+        "bypassPermissions",
+        "--disallowedTools",
+        "Bash(git push:*),Bash(gh pr merge:*),Bash(gh pr create:*),Bash(kaggle:*)",
+        # Lean worker context (~10k vs ~28k default): core tools only, no MCP, no skills.
+        "--tools", worker_tools,
+        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+        "--disable-slash-commands",
+    ]
+    if resume_session_id:
+        cmd.extend(["--resume", resume_session_id])
+    if agent:
+        cmd.extend(["--agent", agent])
+    if model:
+        cmd.extend(["--model", model])
+    if allowed_tools:
+        cmd.extend(["--allowedTools", allowed_tools])
+
+    log_path = LOGS_DIR / f"{task_id}-turn-{turn}.json"
+    live_log = LOGS_DIR / f"{task_id}.live.log"
+
+    _ensure_worker_tmux_window(task_id, live_log)
+    job_id = _moshi_job_start(repo, f"{task_id} (turn {turn})")
+
+    cfg_eff = cfg if cfg is not None else {"context_window_tokens": ctx_window}
+    active_model: str | None = model
+    current_ctx_window = resolve_context_window(active_model, cfg_eff)
+    last_live_tokens = 0
+    stopped_by_guard = False
+
+    raw_lines: list[str] = []
+    result_payload: dict | None = None
+    last_session_id: str | None = None
+    returncode = 1
+    job_ended = False
+
+    def _emit_live(tokens_val: int) -> None:
+        if on_live_update is None:
+            return
+        pct_val = (tokens_val / current_ctx_window * 100.0) if current_ctx_window else 0.0
+        on_live_update(
+            {
+                "model": active_model,
+                "context_window_tokens": current_ctx_window,
+                "last_context_tokens": tokens_val,
+                "last_context_pct": round(pct_val, 2),
+            }
+        )
+
+    try:
+        with (
+            log_path.open("w", encoding="utf-8") as raw_f,
+            live_log.open("a", buffering=1, encoding="utf-8") as live_f,
+        ):
+            live_f.write(f"\n=== {task_id} | turn {turn} | {repo} ===\n")
+            live_f.flush()
+
+            worker_env = os.environ.copy()
+            worker_env.pop("TMUX", None)
+            worker_env["ORCH_WORKER"] = "1"
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(worktree),
+                env=worker_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    raw_lines.append(line)
+                    raw_f.write(line)
+                    raw_f.flush()
+
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        live_f.write(stripped + "\n")
+                        live_f.flush()
+                        continue
+
+                    if isinstance(obj, dict):
+                        if obj.get("session_id"):
+                            last_session_id = str(obj["session_id"])
+
+                        ev_type = obj.get("type")
+                        if ev_type == "system" and obj.get("subtype") == "init":
+                            init_model = obj.get("model")
+                            if init_model:
+                                active_model = str(init_model)
+                                current_ctx_window = resolve_context_window(active_model, cfg_eff)
+                                _emit_live(last_live_tokens)
+                        elif ev_type == "assistant":
+                            asst_tokens, asst_model = extract_assistant_context_tokens(obj)
+                            model_changed = False
+                            if asst_model and asst_model != active_model:
+                                active_model = asst_model
+                                current_ctx_window = resolve_context_window(active_model, cfg_eff)
+                                model_changed = True
+                            if asst_tokens > 0:
+                                last_live_tokens = asst_tokens
+                                _emit_live(last_live_tokens)
+                                pct_live = (
+                                    (last_live_tokens / current_ctx_window * 100.0)
+                                    if current_ctx_window
+                                    else 0.0
+                                )
+                                if context_over_budget(last_live_tokens, context_budget_tokens):
+                                    for formatted in _format_stream_event(obj):
+                                        live_f.write(formatted + "\n")
+                                    live_f.write(
+                                        f"[guard] context {last_live_tokens:,} tokens "
+                                        f">= budget {context_budget_tokens:,} "
+                                        f"({last_live_tokens / context_budget_tokens * 100.0:.1f}% of budget, "
+                                        f"{pct_live:.1f}% of {current_ctx_window:,} window) — hard-stopping worker\n"
+                                    )
+                                    live_f.flush()
+                                    try:
+                                        proc.terminate()
+                                        try:
+                                            proc.wait(timeout=5)
+                                        except subprocess.TimeoutExpired:
+                                            proc.kill()
+                                            proc.wait()
+                                    except OSError:
+                                        pass
+                                    stopped_by_guard = True
+                                    break
+                            elif model_changed:
+                                _emit_live(last_live_tokens)
+                        elif ev_type == "result":
+                            result_payload = obj
+
+                        for formatted in _format_stream_event(obj):
+                            live_f.write(formatted + "\n")
+                            live_f.flush()
+                    else:
+                        live_f.write(stripped + "\n")
+                        live_f.flush()
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
+            returncode = proc.returncode if stopped_by_guard and proc.returncode is not None else proc.wait()
+
+        payload = dict(result_payload) if result_payload is not None else parse_claude_json("".join(raw_lines))
+        if last_session_id and not payload.get("session_id"):
+            payload["session_id"] = last_session_id
+
+        observed_windows = record_observed_model_windows(payload)
+        if active_model and active_model in observed_windows:
+            current_ctx_window = resolve_context_window(
+                active_model, cfg_eff, observed_window=observed_windows[active_model]
+            )
+        elif observed_windows and not active_model:
+            first_m, first_w = next(iter(observed_windows.items()))
+            active_model = first_m
+            current_ctx_window = resolve_context_window(active_model, cfg_eff, observed_window=first_w)
+
+        if stopped_by_guard:
+            payload["is_error"] = False
+            if not payload.get("result"):
+                pct_stop = (last_live_tokens / current_ctx_window * 100.0) if current_ctx_window else 0.0
+                payload["result"] = (
+                    f"Stopped by live context guard at {pct_stop:.1f}% "
+                    f"({last_live_tokens:,}/{current_ctx_window:,} tokens)."
+                )
+        elif returncode != 0 and not payload.get("result"):
+            payload["is_error"] = True
+            payload["result"] = ("".join(raw_lines).strip() or f"claude exited with code {returncode}")
+
+        payload["_returncode"] = returncode
+        payload["_log_path"] = str(log_path)
+        payload["_stopped_by_ctx_guard"] = stopped_by_guard
+        payload["_live_context_tokens"] = last_live_tokens
+        payload["_context_window"] = current_ctx_window
+        payload["_model"] = active_model
+
+        tokens = last_live_tokens if last_live_tokens > 0 else extract_context_tokens(payload)
+        pct = (tokens / current_ctx_window * 100.0) if current_ctx_window else 0.0
+        is_err = False if stopped_by_guard else (bool(payload.get("is_error")) or returncode != 0)
+        status = "guard_stop" if stopped_by_guard else ("error" if is_err else "in_review")
+        _moshi_job_end(job_id, is_error=is_err, message=f"{status} | ctx {pct:.1f}% | turn {turn}")
+        job_ended = True
+        return payload
+    finally:
+        if not job_ended:
+            _moshi_job_end(job_id, is_error=True, message=f"error | interrupted | turn {turn}")
+
+
+def write_relay_handoff(
+    task_id: str,
+    repo: str,
+    branch: str,
+    base_branch: str,
+    worktree: Path,
+    relay_index: int,
+    tokens: int,
+    ctx_window: int,
+    context_budget_tokens: int,
+    brief: str,
+    feedback: str | None = None,
+) -> Path:
+    HANDOFFS_DIR.mkdir(parents=True, exist_ok=True)
+    handoff_path = HANDOFFS_DIR / f"{task_id}-relay-{relay_index}.md"
+
+    pct = (tokens / ctx_window * 100.0) if ctx_window else 0.0
+    git_log = run(["git", "log", "-n", "8", "--oneline"], cwd=worktree, check=False).stdout.strip()
+    git_status = run(["git", "status", "--short"], cwd=worktree, check=False).stdout.strip()
+    diff_committed = run(["git", "diff", f"{base_branch}..HEAD", "--stat"], cwd=worktree, check=False).stdout.strip()
+    diff_uncommitted = run(["git", "diff", "--stat"], cwd=worktree, check=False).stdout.strip()
+
+    live_log = LOGS_DIR / f"{task_id}.live.log"
+    live_tail = "(no live log)"
+    if live_log.exists():
+        try:
+            lines = live_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            live_tail = "\n".join(lines[-40:]) if lines else "(empty)"
+        except OSError:
+            live_tail = "(unable to read live log)"
+
+    feedback_section = ""
+    if feedback and feedback.strip():
+        feedback_section = f"\n## Active Review Feedback\n\n{feedback.strip()}\n"
+
+    content = (
+        f"# Auto-Handoff Relay — {task_id} (Relay {relay_index})\n\n"
+        f"- **Task ID:** {task_id}\n"
+        f"- **Repo:** {repo}\n"
+        f"- **Branch:** `{branch}` (base: `{base_branch}`)\n"
+        f"- **Relay:** {relay_index}\n"
+        f"- **Context Guard:** {tokens:,} / {ctx_window:,} tokens ({pct:.1f}% of window; budget {context_budget_tokens:,} tokens)\n"
+        f"- **Generated At:** {now_iso()}\n\n"
+        f"## Original Brief\n\n{brief.strip()}\n"
+        f"{feedback_section}\n"
+        f"## Recent Commits (`git log -n 8 --oneline`)\n\n```\n{git_log or '(none)'}\n```\n\n"
+        f"## Working Tree Status (`git status --short`)\n\n```\n{git_status or '(clean)'}\n```\n\n"
+        f"## Committed Diff Stat (`git diff {base_branch}..HEAD --stat`)\n\n```\n{diff_committed or '(none)'}\n```\n\n"
+        f"## Uncommitted Diff Stat (`git diff --stat`)\n\n```\n{diff_uncommitted or '(none)'}\n```\n\n"
+        f"## Recent Live Log (Last 40 Lines)\n\n```\n{live_tail}\n```\n\n"
+        "## Continuation Rules\n\n"
+        "- You are a fresh 0%-context worker taking over this worktree after the previous worker hit the context ceiling.\n"
+        "- Pick up directly from the current worktree state, including any uncommitted edits.\n"
+        "- Do not redo work that is already completed and committed.\n"
+        "- Finish the remaining work, run relevant tests/checks, and verify everything passes.\n"
+        "- Commit your changes cleanly to this branch. Omit AI names and Co-Authored-By trailers.\n"
+        "- End with a concise summary: files changed, tests run + results, and any blockers or risks.\n"
+    )
+    handoff_path.write_text(content, encoding="utf-8")
+    return handoff_path
+
+
+def run_worker_with_context_guard(
+    *,
+    cfg: dict,
+    ledger: dict,
+    task_rec: dict,
+    worktree: Path,
+    initial_prompt: str,
+    start_turn: int,
+    context_budget_tokens: int,
+    max_relays: int,
+    initial_resume_sid: str | None = None,
+    agent: str | None = None,
+    model: str | None = None,
+    allowed_tools: str | None = None,
+    feedback: str | None = None,
+) -> tuple[dict, int]:
+    task_id = task_rec["task_id"]
+    repo = task_rec["repo"]
+    branch = task_rec["branch"]
+    base_branch = task_rec["base_branch"]
+    brief = task_rec.get("brief") or ""
+
+    total_relays = int(task_rec.get("relays", 0))
+    relays_this_call = 0
+    current_turn = start_turn
+    current_prompt = initial_prompt
+    current_resume_sid = initial_resume_sid
+
+    initial_model = model or task_rec.get("model")
+    initial_ctx_window = resolve_context_window(initial_model, cfg)
+
+    task_rec["status"] = "running"
+    task_rec["turns"] = current_turn
+    task_rec["relays"] = total_relays
+    task_rec["context_budget_tokens"] = context_budget_tokens
+    if initial_model:
+        task_rec["model"] = initial_model
+    task_rec["context_window_tokens"] = initial_ctx_window
+    task_rec["last_context_tokens"] = 0
+    task_rec["last_context_pct"] = 0.0
+    task_rec["needs_reset"] = False
+    task_rec["updated_at"] = now_iso()
+    ledger["tasks"][task_id] = task_rec
+    save_ledger(ledger)
+
+    def _on_live_update(update: dict) -> None:
+        task_rec["status"] = "running"
+        if update.get("model"):
+            task_rec["model"] = update["model"]
+        if update.get("context_window_tokens"):
+            task_rec["context_window_tokens"] = int(update["context_window_tokens"])
+        task_rec["last_context_tokens"] = int(update.get("last_context_tokens", 0))
+        task_rec["last_context_pct"] = float(update.get("last_context_pct", 0.0))
+        task_rec["relays"] = total_relays
+        task_rec["updated_at"] = now_iso()
+        save_ledger(ledger)
+
+    while True:
+        task_rec["turns"] = current_turn
+        task_rec["status"] = "running"
+        task_rec["relays"] = total_relays
+        task_rec["updated_at"] = now_iso()
+        save_ledger(ledger)
+
+        payload = run_claude_worker(
+            worktree=worktree,
+            prompt=current_prompt,
+            task_id=task_id,
+            turn=current_turn,
+            repo=repo,
+            ctx_window=int(task_rec.get("context_window_tokens") or initial_ctx_window),
+            context_budget_tokens=context_budget_tokens,
+            cfg=cfg,
+            resume_session_id=current_resume_sid,
+            agent=agent,
+            model=model,
+            allowed_tools=allowed_tools,
+            on_live_update=_on_live_update,
+        )
+
+        tokens = int(payload.get("_live_context_tokens") or 0) or extract_context_tokens(payload)
+        ctx_window = int(
+            payload.get("_context_window") or resolve_context_window(payload.get("_model") or model, cfg)
+        )
+        pct = (tokens / ctx_window * 100.0) if ctx_window else 0.0
+
+        if payload.get("_model"):
+            task_rec["model"] = payload["_model"]
+        task_rec["context_window_tokens"] = ctx_window
+        task_rec["last_context_tokens"] = tokens
+        task_rec["last_context_pct"] = round(pct, 2)
+        task_rec["session_id"] = payload.get("session_id") or task_rec.get("session_id")
+        task_rec["total_cost_usd"] = round(
+            float(task_rec.get("total_cost_usd", 0.0)) + float(payload.get("total_cost_usd") or 0.0),
+            4,
+        )
+        task_rec["last_log"] = payload.get("_log_path")
+        task_rec["updated_at"] = now_iso()
+
+        if payload.get("_stopped_by_ctx_guard"):
+            handoff_index = total_relays + 1
+            handoff_path = write_relay_handoff(
+                task_id=task_id,
+                repo=repo,
+                branch=branch,
+                base_branch=base_branch,
+                worktree=worktree,
+                relay_index=handoff_index,
+                tokens=tokens,
+                ctx_window=ctx_window,
+                context_budget_tokens=context_budget_tokens,
+                brief=brief,
+                feedback=feedback,
+            )
+            task_rec["last_handoff"] = str(handoff_path)
+            live_log = LOGS_DIR / f"{task_id}.live.log"
+
+            if relays_this_call < max_relays:
+                relays_this_call += 1
+                total_relays += 1
+                current_turn += 1
+
+                task_rec["relays"] = total_relays
+                task_rec["turns"] = current_turn
+                task_rec["session_id"] = None
+                task_rec["last_context_tokens"] = 0
+                task_rec["last_context_pct"] = 0.0
+                task_rec["needs_reset"] = False
+                task_rec["status"] = "running"
+                task_rec["updated_at"] = now_iso()
+                save_ledger(ledger)
+
+                try:
+                    with live_log.open("a", encoding="utf-8") as lf:
+                        lf.write(
+                            f"[relay] starting fresh 0%-context worker "
+                            f"(relay {relays_this_call}/{max_relays}) | handoff: {handoff_path}\n"
+                        )
+                except OSError:
+                    pass
+
+                handoff_text = handoff_path.read_text(encoding="utf-8")
+                current_prompt = (
+                    f"Handoff file: {handoff_path}\n\n"
+                    f"{handoff_text}"
+                )
+                current_resume_sid = None
+                continue
+
+            try:
+                with live_log.open("a", encoding="utf-8") as lf:
+                    lf.write(
+                        f"[guard] max_relays ({max_relays}) reached — pausing task (status=paused_ctx)\n"
+                    )
+            except OSError:
+                pass
+
+            task_rec["relays"] = total_relays
+            task_rec["status"] = "paused_ctx"
+            task_rec["needs_reset"] = True
+            task_rec["updated_at"] = now_iso()
+            save_ledger(ledger)
+            return payload, relays_this_call
+
+        is_err = bool(payload.get("is_error")) or payload.get("_returncode", 0) != 0
+        needs_reset = context_over_budget(tokens, context_budget_tokens)
+        task_rec["relays"] = total_relays
+        task_rec["status"] = "error" if is_err else "in_review"
+        task_rec["needs_reset"] = needs_reset
+        task_rec["updated_at"] = now_iso()
+        save_ledger(ledger)
+        return payload, relays_this_call
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    ledger = load_ledger()
+
+    print("=== Registered Repos ===")
+    for alias, r in cfg.get("repos", {}).items():
+        gh = r.get("github") or "(local / unset)"
+        print(f"  {alias:8s}  {r['name']:24s}  {gh:36s}  {r['path']}")
+
+    tasks = ledger.get("tasks", {})
+    print("\n=== Tasks ===")
+    if not tasks:
+        print("  (none)")
+        return
+    for tid, t in tasks.items():
+        if not args.all and t.get("status") in ("merged", "cleaned"):
+            continue
+        ctx = f"{t.get('last_context_pct', 0):.1f}%"
+        reset_flag = " [RESET_NEXT]" if t.get("needs_reset") else ""
+        issue = f"#{t['issue']}" if t.get("issue") else "-"
+        relays = int(t.get("relays") or 0)
+        relay_part = f"  relays={relays}" if relays > 0 else ""
+        print(
+            f"  {tid:28s}  repo={t['repo']:6s}  status={t['status']:10s}  "
+            f"issue={issue:5s}  turns={t.get('turns', 0)}{relay_part}  ctx={ctx}{reset_flag}"
+        )
+
+
+def resolve_budget_arg(args: argparse.Namespace, cfg: dict) -> int:
+    explicit = getattr(args, "context_budget_tokens", None)
+    if explicit is not None:
+        return int(explicit)
+    return default_context_budget(cfg)
+
+
+def cmd_spawn(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    ledger = load_ledger()
+    repo, repo_path = resolve_repo(cfg, args.repo)
+
+    task_id = f"{args.repo}-{args.slug}"
+    if task_id in ledger["tasks"] and ledger["tasks"][task_id].get("status") not in ("merged", "cleaned"):
+        sys.exit(f"Active task '{task_id}' already exists. Use 'orch resume' or 'orch cleanup' first.")
+
+    base_branch = args.base or repo.get("default_branch") or "main"
+    # Fallback to current HEAD if base_branch doesn't exist locally
+    chk = run(["git", "rev-parse", "--verify", base_branch], cwd=repo_path, check=False)
+    if chk.returncode != 0:
+        head_res = run(["git", "symbolic-ref", "--short", "HEAD"], cwd=repo_path, check=False)
+        base_branch = head_res.stdout.strip() if head_res.returncode == 0 else "HEAD"
+
+    branch = f"orch/{args.slug}"
+    worktree = repo_path / ".worktrees" / args.slug
+    ensure_worktree_excluded(repo_path)
+
+    if worktree.exists():
+        sys.exit(f"Worktree path already exists: {worktree}")
+
+    worktree.parent.mkdir(parents=True, exist_ok=True)
+    # Create branch & worktree
+    wt_res = run(["git", "worktree", "add", "-b", branch, str(worktree), base_branch], cwd=repo_path, check=False)
+    if wt_res.returncode != 0:
+        sys.exit(f"Failed to create worktree:\n{wt_res.stderr}")
+
+    brief = read_text_or_file(args.brief)
+    test_hint = f"\nTest command: `{repo['test_cmd']}`" if repo.get("test_cmd") else ""
+    worker_prompt = (
+        "You are an autonomous coding worker operating in an isolated git worktree.\n"
+        f"Branch: {branch} (base: {base_branch})\n"
+        "Rules:\n"
+        "- Only modify files inside this worktree.\n"
+        "- Run relevant tests/checks before finishing.\n"
+        "- Commit your changes cleanly to this branch. Omit AI names and Co-Authored-By trailers.\n"
+        "- End with a concise summary: files changed, tests run + results, and any blockers or risks.\n"
+        f"{test_hint}\n\n"
+        f"Task Brief:\n{brief}\n"
+    )
+
+    budget = resolve_budget_arg(args, cfg)
+    max_relays = args.max_relays if args.max_relays is not None else int(cfg.get("default_max_relays", 3))
+    model = args.model or cfg.get("default_worker_model")  # workers default to Sonnet; --model overrides
+
+    task_rec = {
+        "task_id": task_id,
+        "repo": args.repo,
+        "repo_path": str(repo_path),
+        "worktree": str(worktree),
+        "branch": branch,
+        "base_branch": base_branch,
+        "issue": args.issue,
+        "agent": args.agent,
+        "model": model,
+        "brief": brief,
+        "status": "running",
+        "session_id": None,
+        "turns": 1,
+        "relays": 0,
+        "context_budget_tokens": budget,
+        "context_window_tokens": resolve_context_window(model, cfg),
+        "last_context_tokens": 0,
+        "last_context_pct": 0.0,
+        "needs_reset": False,
+        "total_cost_usd": 0.0,
+        "last_log": None,
+        "last_handoff": None,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+
+    payload, relays_used = run_worker_with_context_guard(
+        cfg=cfg,
+        ledger=ledger,
+        task_rec=task_rec,
+        worktree=worktree,
+        initial_prompt=worker_prompt,
+        start_turn=1,
+        context_budget_tokens=budget,
+        max_relays=max_relays,
+        initial_resume_sid=None,
+        agent=args.agent,
+        model=model,
+        allowed_tools=args.allowed_tools,
+    )
+
+    tokens = int(task_rec.get("last_context_tokens") or 0)
+    pct = float(task_rec.get("last_context_pct") or 0.0)
+    relay_info = f" | Relays: {task_rec.get('relays', 0)}" if task_rec.get("relays") else ""
+    print(f"Task: {task_id} | Status: {task_rec['status']}{relay_info} | Context: {tokens:,} tokens ({pct:.1f}%)")
+    if task_rec["status"] == "paused_ctx":
+        print(
+            f"PAUSED_CTX: relay cap ({max_relays}) reached at >= {budget:,} tokens. "
+            f"Handoff saved: {task_rec.get('last_handoff')}"
+        )
+        print(f"Resume with: orch resume {task_id} --feedback \"Continue from handoff\"")
+    elif task_rec.get("needs_reset"):
+        print(f"CONTEXT_THRESHOLD_REACHED (>= {budget:,} tokens): next resume will spawn a fresh 0%-context worker.")
+    print(f"Worktree: {worktree}")
+    print(f"Log: {task_rec['last_log']}")
+    print("\n--- Worker Summary ---")
+    print(payload.get("result", "(no result text)"))
+
+
+def cmd_resume(args: argparse.Namespace) -> None:
+    cfg = load_config()
+    ledger = load_ledger()
+    task = ledger["tasks"].get(args.task_id)
+    if not task:
+        sys.exit(f"Unknown task_id: {args.task_id}")
+
+    worktree = Path(task["worktree"])
+    if not worktree.exists():
+        sys.exit(f"Worktree missing: {worktree}")
+
+    feedback = read_text_or_file(args.feedback)
+    turn = int(task.get("turns", 0)) + 1
+    fresh = args.force_fresh or bool(task.get("needs_reset")) or not task.get("session_id")
+
+    if fresh:
+        git_log = run(["git", "log", "-n", "5", "--oneline"], cwd=worktree, check=False).stdout.strip()
+        git_stat = run(["git", "diff", f"{task['base_branch']}..HEAD", "--stat"], cwd=worktree, check=False).stdout.strip()
+        handoff_note = f"Previous handoff: {task['last_handoff']}\n" if task.get("last_handoff") else ""
+        prompt = (
+            "You are a fresh 0%-context worker taking over an existing worktree branch after review.\n"
+            f"Branch: {task['branch']} (base: {task['base_branch']})\n"
+            f"{handoff_note}"
+            f"Recent commits:\n{git_log or '(none)'}\n\n"
+            f"Diff stat vs base:\n{git_stat or '(none)'}\n\n"
+            "Review feedback to address:\n"
+            f"{feedback}\n\n"
+            "Rules: address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary."
+        )
+        resume_sid = None
+        mode = "fresh-reset"
+    else:
+        prompt = (
+            "Review feedback to address:\n"
+            f"{feedback}\n\n"
+            "Address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary."
+        )
+        resume_sid = task["session_id"]
+        mode = "resumed"
+
+    budget = task_context_budget(task, cfg)
+    max_relays = args.max_relays if args.max_relays is not None else int(cfg.get("default_max_relays", 3))
+
+    payload, relays_used = run_worker_with_context_guard(
+        cfg=cfg,
+        ledger=ledger,
+        task_rec=task,
+        worktree=worktree,
+        initial_prompt=prompt,
+        start_turn=turn,
+        context_budget_tokens=budget,
+        max_relays=max_relays,
+        initial_resume_sid=resume_sid,
+        agent=args.agent or task.get("agent"),
+        model=args.model or task.get("model"),
+        allowed_tools=args.allowed_tools,
+        feedback=feedback,
+    )
+
+    tokens = int(task.get("last_context_tokens") or 0)
+    pct = float(task.get("last_context_pct") or 0.0)
+    relay_info = f" | Relays: {task.get('relays', 0)}" if task.get("relays") else ""
+    print(
+        f"Task: {args.task_id} ({mode}, turn {task['turns']}) | Status: {task['status']}{relay_info} "
+        f"| Context: {tokens:,} tokens ({pct:.1f}%)"
+    )
+    if task["status"] == "paused_ctx":
+        print(
+            f"PAUSED_CTX: relay cap ({max_relays}) reached at >= {budget:,} tokens. "
+            f"Handoff saved: {task.get('last_handoff')}"
+        )
+        print(f"Resume with: orch resume {args.task_id} --feedback \"Continue from handoff\"")
+    elif task.get("needs_reset"):
+        print(f"CONTEXT_THRESHOLD_REACHED (>= {budget:,} tokens): next resume will spawn a fresh 0%-context worker.")
+    print(f"Log: {task['last_log']}")
+    print("\n--- Worker Summary ---")
+    print(payload.get("result", "(no result text)"))
+
+
+def cmd_diff(args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    task = ledger["tasks"].get(args.task_id)
+    if not task:
+        sys.exit(f"Unknown task_id: {args.task_id}")
+    wt = Path(task["worktree"])
+    base = task["base_branch"]
+
+    print("=== Working Tree Status ===")
+    print(run(["git", "status", "-s"], cwd=wt, check=False).stdout or "(clean)")
+    print("=== Commits ===")
+    print(run(["git", "log", f"{base}..HEAD", "--oneline"], cwd=wt, check=False).stdout or "(none)")
+    print("=== Diff Stat ===")
+    print(run(["git", "diff", f"{base}..HEAD", "--stat"], cwd=wt, check=False).stdout or "(none)")
+    if args.full:
+        print("=== Full Diff ===")
+        print(run(["git", "diff", f"{base}..HEAD"], cwd=wt, check=False).stdout)
+
+
+def _find_cursor_agent() -> str | None:
+    found = shutil.which("cursor-agent")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "cursor-agent"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def _load_shared_review_rubric() -> str:
+    rubric_path = Path.home() / ".codex" / "AGENTS.md"
+    try:
+        if rubric_path.is_file():
+            text = rubric_path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+    except OSError:
+        pass
+    return (
+        "You are strictly a read-only code reviewer. Never attempt to modify files, "
+        "run mutating git/shell commands, or access the network.\n\n"
+        "Review Axes:\n"
+        "1. Spec compliance: requirements and acceptance criteria satisfied without scope creep.\n"
+        "2. Correctness & edge cases: bugs, off-by-ones, silent failures, race conditions, error handling.\n"
+        "3. AI/ML rigor (when applicable): data leakage, silent shape/dtype bugs, unverified metrics, split hygiene.\n"
+        "4. Architecture & maintainability: clean abstractions, no shortcuts/tech debt, ADR/glossary adherence.\n"
+        "5. Attribution hygiene: zero AI names, Co-Authored-By trailers, or agent attribution.\n\n"
+        "Output Format:\n"
+        "- Start with a one-line verdict: APPROVE, CHANGES_REQUESTED, or BLOCKED.\n"
+        "- Group findings by severity: BLOCKER, MAJOR, NIT.\n"
+        "- Cite exact path:line, concrete risk, and crisp fix suggestion. Skip pleasantries and diff recaps."
+    )
+
+
+def _stream_review_process(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    live_log: Path,
+    reviewer: str,
+    stdin_text: str | None = None,
+) -> tuple[int, str]:
+    live_log.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    rc = -1
+
+    with live_log.open("w", buffering=1, encoding="utf-8") as live_f:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=(subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            live_f.write(f"[start] {reviewer} pid={proc.pid}\n")
+            live_f.flush()
+
+            writer_thread: threading.Thread | None = None
+            if stdin_text is not None and proc.stdin is not None:
+                def _write_stdin() -> None:
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(stdin_text)
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                        except OSError:
+                            pass
+
+                writer_thread = threading.Thread(target=_write_stdin, daemon=True)
+                writer_thread.start()
+
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    lines.append(line)
+                    live_f.write(line)
+                    live_f.flush()
+            finally:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+                if writer_thread is not None:
+                    writer_thread.join(timeout=5)
+
+            rc = proc.wait()
+        finally:
+            live_f.write(f"[result] exit={rc}\n")
+            live_f.flush()
+
+    return rc, "".join(lines)
+
+
+def _run_codex_review(
+    codex_bin: str,
+    wt: Path,
+    review_prompt: str,
+    review_log: Path,
+    review_env: dict[str, str],
+    model: str | None = None,
+) -> tuple[str, Path]:
+    cmd = [
+        codex_bin,
+        "exec",
+        "--sandbox",
+        "read-only",
+        "-c",
+        'approval_policy="never"',
+        "--strict-config",
+        "--output-last-message",
+        str(review_log),
+    ]
+    if model:
+        cmd.extend(["-m", model])
+    cmd.append("-")
+
+    live_log = review_log.with_suffix(".live.log")
+    rc, output = _stream_review_process(
+        cmd,
+        cwd=wt,
+        env=review_env,
+        live_log=live_log,
+        reviewer="codex",
+        stdin_text=review_prompt,
+    )
+    if rc != 0:
+        err_out = output.strip()
+        raise RuntimeError(f"codex review failed (exit {rc}):\n{err_out}")
+
+    if review_log.exists() and review_log.read_text(encoding="utf-8").strip():
+        review_text = review_log.read_text(encoding="utf-8").strip()
+    else:
+        review_text = output.strip()
+        review_log.write_text(review_text + ("\n" if review_text else ""), encoding="utf-8")
+    return review_text, review_log
+
+
+def _run_cursor_review(
+    cursor_bin: str,
+    wt: Path,
+    review_prompt: str,
+    review_log: Path,
+    review_env: dict[str, str],
+    model: str | None = None,
+) -> tuple[str, Path]:
+    rubric = _load_shared_review_rubric()
+    full_prompt = (
+        f"{rubric}\n\n"
+        "---\n\n"
+        f"{review_prompt}"
+    )
+    cmd = [
+        cursor_bin,
+        "-p",
+        "--mode",
+        "ask",
+        "--sandbox",
+        "enabled",
+        "--trust",
+        "--workspace",
+        str(wt),
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    cmd.append(full_prompt)
+
+    live_log = review_log.with_suffix(".live.log")
+    rc, output = _stream_review_process(
+        cmd,
+        cwd=wt,
+        env=review_env,
+        live_log=live_log,
+        reviewer="cursor",
+        stdin_text=None,
+    )
+    if rc != 0:
+        err_out = output.strip()
+        raise RuntimeError(f"cursor review failed (exit {rc}):\n{err_out}")
+
+    review_text = output.strip()
+    review_log.write_text(review_text + ("\n" if review_text else ""), encoding="utf-8")
+    return review_text, review_log
+
+
+def cmd_review(args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    task = ledger["tasks"].get(args.task_id)
+    if not task:
+        sys.exit(f"Unknown task_id: {args.task_id}")
+
+    wt = Path(task["worktree"])
+    if not wt.exists():
+        sys.exit(f"Worktree missing: {wt}")
+
+    reviewer = args.reviewer
+    need_codex = reviewer in ("codex", "both")
+    need_cursor = reviewer in ("cursor", "both")
+
+    codex_bin = shutil.which("codex") if need_codex else None
+    if need_codex and not codex_bin:
+        sys.exit("codex CLI not found on PATH. Install Codex CLI before running 'orch review'.")
+
+    cursor_bin = _find_cursor_agent() if need_cursor else None
+    if need_cursor and not cursor_bin:
+        sys.exit("cursor-agent CLI not found on PATH or ~/.local/bin/cursor-agent. Install Cursor CLI first.")
+
+    base = task["base_branch"]
+    diff_res = run(["git", "diff", f"{base}...HEAD"], cwd=wt, check=False)
+    if diff_res.returncode != 0:
+        sys.exit(f"Failed to compute git diff {base}...HEAD:\n{diff_res.stderr.strip()}")
+    if not diff_res.stdout.strip():
+        sys.exit(f"Empty diff for {args.task_id}: git diff {base}...HEAD has no changes to review.")
+
+    status_short = run(["git", "status", "--short"], cwd=wt, check=False).stdout.strip()
+    commits = run(["git", "log", f"{base}..HEAD", "--oneline"], cwd=wt, check=False).stdout.strip()
+
+    issue_line = f"Issue: #{task['issue']}\n" if task.get("issue") else ""
+    brief_text = task.get("brief") or "(no task brief recorded in ledger)"
+    extra_section = ""
+    if args.extra:
+        extra_text = read_text_or_file(args.extra).strip()
+        if extra_text:
+            extra_section = f"\nAdditional Review Instructions:\n{extra_text}\n"
+
+    review_prompt = (
+        "Review the changes on this branch strictly in read-only mode using the rubric and output format in ~/.codex/AGENTS.md.\n"
+        f"Task ID: {args.task_id}\n"
+        f"Repo: {task['repo']}\n"
+        f"Branch: {task['branch']} (base: {base})\n"
+        f"{issue_line}\n"
+        f"Task Brief:\n{brief_text}\n\n"
+        f"Commits ({base}..HEAD):\n{commits or '(none)'}\n\n"
+        f"Working Tree Status (git status --short):\n{status_short or '(clean)'}\n"
+        f"{extra_section}\n"
+        f"Inspect `git diff {base}...HEAD` and any relevant files in this worktree to verify spec compliance, "
+        "correctness, edge cases, architecture, and attribution hygiene. Do not attempt any edits or mutating commands.\n"
+    )
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    review_num = int(task.get("review_count", 0)) + 1
+    codex_log = LOGS_DIR / f"{args.task_id}-review-codex-{review_num}.md"
+    cursor_log = LOGS_DIR / f"{args.task_id}-review-cursor-{review_num}.md"
+
+    review_env = os.environ.copy()
+    review_env.pop("TMUX", None)
+
+    results: dict[str, tuple[str, Path]] = {}
+    errors: list[str] = []
+
+    if reviewer == "codex":
+        assert codex_bin is not None
+        try:
+            results["codex"] = _run_codex_review(codex_bin, wt, review_prompt, codex_log, review_env, args.model)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    elif reviewer == "cursor":
+        assert cursor_bin is not None
+        try:
+            results["cursor"] = _run_cursor_review(cursor_bin, wt, review_prompt, cursor_log, review_env, args.model)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
+    else:
+        assert codex_bin is not None and cursor_bin is not None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_codex = pool.submit(_run_codex_review, codex_bin, wt, review_prompt, codex_log, review_env, args.model)
+            fut_cursor = pool.submit(_run_cursor_review, cursor_bin, wt, review_prompt, cursor_log, review_env, args.model)
+            for name, fut in (("codex", fut_codex), ("cursor", fut_cursor)):
+                try:
+                    results[name] = fut.result()
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+
+    if results:
+        saved_logs = {name: str(path) for name, (_, path) in results.items()}
+        task["review_count"] = review_num
+        task["last_review_logs"] = saved_logs
+        task["last_review_log"] = saved_logs.get("codex") or next(iter(saved_logs.values()))
+        task["updated_at"] = now_iso()
+        save_ledger(ledger)
+
+    if reviewer == "both":
+        for name, label in (("codex", "CODEX REVIEW"), ("cursor", "CURSOR REVIEW")):
+            if name in results:
+                text, path = results[name]
+                print(f"=== {label} ===")
+                print(text)
+                print(f"\n[review saved: {path}]\n")
+        if errors:
+            sys.exit("\n\n".join(errors))
+    else:
+        text, path = results[reviewer]
+        print(text)
+        print(f"\n[review saved: {path}]")
+
+
+def cmd_merge(args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    task = ledger["tasks"].get(args.task_id)
+    if not task:
+        sys.exit(f"Unknown task_id: {args.task_id}")
+
+    repo_path = Path(task["repo_path"])
+    wt = Path(task["worktree"])
+    branch = task["branch"]
+    base = task["base_branch"]
+
+    # Ensure worktree is clean
+    st = run(["git", "status", "--porcelain"], cwd=wt, check=False).stdout.strip()
+    if st:
+        sys.exit(f"Worktree has uncommitted changes:\n{st}")
+
+    if args.pr:
+        run(["git", "push", "-u", "origin", branch], cwd=wt)
+        title = args.title or f"{branch.replace('orch/', '')}"
+        body = args.body or (f"Closes #{task['issue']}" if task.get("issue") else "Automated worker branch.")
+        pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body], cwd=wt)
+        print(pr.stdout.strip())
+        task["status"] = "pr_open"
+        task["updated_at"] = now_iso()
+        save_ledger(ledger)
+        _close_worker_tmux_window(args.task_id)
+        return
+
+    run(["git", "checkout", base], cwd=repo_path)
+    run(["git", "merge", "--no-ff", branch, "-m", f"Merge {branch}"], cwd=repo_path)
+    if not args.no_push:
+        run(["git", "push", "origin", base], cwd=repo_path)
+    run(["git", "worktree", "remove", str(wt)], cwd=repo_path, check=False)
+    run(["git", "branch", "-d", branch], cwd=repo_path, check=False)
+    _close_worker_tmux_window(args.task_id)
+
+    task["status"] = "merged"
+    task["updated_at"] = now_iso()
+    save_ledger(ledger)
+    print(f"Merged {branch} into {base} and cleaned up worktree.")
+
+
+def cmd_cleanup(args: argparse.Namespace) -> None:
+    ledger = load_ledger()
+    task = ledger["tasks"].get(args.task_id)
+    if not task:
+        sys.exit(f"Unknown task_id: {args.task_id}")
+
+    repo_path = Path(task["repo_path"])
+    wt = Path(task["worktree"])
+    branch = task["branch"]
+
+    if wt.exists():
+        run(["git", "worktree", "remove", "--force", str(wt)], cwd=repo_path, check=False)
+    run(["git", "branch", "-D", branch], cwd=repo_path, check=False)
+    _close_worker_tmux_window(args.task_id)
+
+    task["status"] = "cleaned"
+    task["updated_at"] = now_iso()
+    save_ledger(ledger)
+    print(f"Cleaned up {args.task_id} ({branch}).")
+
+
+def cmd_hud(args: argparse.Namespace) -> None:
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        sys.exit("uv not found on PATH. Install uv before running 'orch hud'.")
+    hud_script = HUB_DIR / "bin" / "orch-hud"
+    if not hud_script.is_file():
+        sys.exit(f"Missing HUD script: {hud_script}")
+    os.execvp(uv_bin, ["uv", "run", "--script", str(hud_script)])
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="orch", description="Local-first multi-repo orchestrator CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_stat = sub.add_parser("status", help="Show registered repos and active tasks")
+    s_stat.add_argument("--all", action="store_true", help="Include merged/cleaned tasks")
+    s_stat.set_defaults(func=cmd_status)
+
+    s_spawn = sub.add_parser("spawn", help="Create worktree and dispatch a Claude Code worker")
+    s_spawn.add_argument("repo", help="Repo alias from repos.json")
+    s_spawn.add_argument("slug", help="Short task slug (used for branch/worktree)")
+    s_spawn.add_argument("--brief", required=True, help="Brief text or @path/to/brief.md")
+    s_spawn.add_argument("--issue", type=int, help="GitHub issue number")
+    s_spawn.add_argument("--agent", help="Claude Code --agent name")
+    s_spawn.add_argument("--model", help="Claude Code --model override")
+    s_spawn.add_argument("--base", help="Base branch override")
+    s_spawn.add_argument("--allowed-tools", help="Claude Code --allowedTools")
+    s_spawn.add_argument("--context-budget-tokens", type=int, help="Absolute context budget (tokens) before hard-stop/reset")
+    s_spawn.add_argument("--max-relays", type=int, help="Max automatic 0%%-context relays before pausing")
+    s_spawn.set_defaults(func=cmd_spawn)
+
+    s_res = sub.add_parser("resume", help="Send review feedback (auto-resets to fresh worker if >= context ceiling)")
+    s_res.add_argument("task_id", help="Task ID from orch status")
+    s_res.add_argument("--feedback", required=True, help="Feedback text or @path/to/feedback.md")
+    s_res.add_argument("--force-fresh", action="store_true", help="Force a fresh 0%%-context worker")
+    s_res.add_argument("--agent", help="Claude Code --agent override")
+    s_res.add_argument("--model", help="Claude Code --model override")
+    s_res.add_argument("--allowed-tools", help="Claude Code --allowedTools")
+    s_res.add_argument("--max-relays", type=int, help="Max automatic 0%%-context relays before pausing")
+    s_res.set_defaults(func=cmd_resume)
+
+    s_diff = sub.add_parser("diff", help="Inspect commits and diff for a task")
+    s_diff.add_argument("task_id")
+    s_diff.add_argument("--full", action="store_true", help="Show full diff")
+    s_diff.set_defaults(func=cmd_diff)
+
+    s_rev = sub.add_parser("review", help="Run read-only code review (codex, cursor, or both) against a task diff")
+    s_rev.add_argument("task_id", help="Task ID from orch status")
+    s_rev.add_argument(
+        "--reviewer",
+        choices=["codex", "cursor", "both"],
+        default="codex",
+        help="Reviewer harness to run (default: codex)",
+    )
+    s_rev.add_argument("--model", help="Reviewer model override (-m for codex, --model for cursor)")
+    s_rev.add_argument("--extra", help="Additional review instructions or @path/to/instructions.md")
+    s_rev.set_defaults(func=cmd_review)
+
+    s_merge = sub.add_parser("merge", help="Merge approved task branch or open PR")
+    s_merge.add_argument("task_id")
+    s_merge.add_argument("--pr", action="store_true", help="Push and open GitHub PR instead of merging locally")
+    s_merge.add_argument("--no-push", action="store_true", help="Merge locally without pushing")
+    s_merge.add_argument("--title", help="PR title (with --pr)")
+    s_merge.add_argument("--body", help="PR body (with --pr)")
+    s_merge.set_defaults(func=cmd_merge)
+
+    s_clean = sub.add_parser("cleanup", help="Remove worktree and branch for an abandoned task")
+    s_clean.add_argument("task_id")
+    s_clean.set_defaults(func=cmd_cleanup)
+
+    s_hud = sub.add_parser("hud", help="Launch the 3-pane TUI dashboard (orch-hud)")
+    s_hud.set_defaults(func=cmd_hud)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,2528 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["textual>=0.85"]
+# ///
+"""Transparent RPG party-card TUI dashboard for AGY subagents, Claude Code workers, and reviewers."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from rich.text import Text
+from textual import events
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.reactive import reactive
+from textual.widgets import Input, Static
+
+HUB_DIR = Path(__file__).resolve().parent.parent
+REPOS_FILE = HUB_DIR / "repos.json"
+STATE_DIR = HUB_DIR / "state"
+LOGS_DIR = STATE_DIR / "logs"
+LEDGER_FILE = STATE_DIR / "ledger.json"
+AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+
+DEFAULT_CTX_WINDOW = 200_000
+DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000
+DEFAULT_CONTEXT_WARN_TOKENS = 80_000
+MAX_AGY_SUBAGENTS = 15
+CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+MAX_CLAUDE_SUBAGENTS = 15
+LOCAL_RUNS_DIR = STATE_DIR / "local" / "runs"
+LOCAL_WINDOW_S = 30 * 60  # only ask-local runs touched in the last 30 min
+MAX_LOCAL_RUNS = 10
+CLAUDE_SUB_WINDOW_S = 30 * 60  # only agent files touched in the last 30 min
+CLAUDE_SUB_DIR_HORIZON_S = 6 * 3600  # cheap pre-filter on subagents/ dir mtime
+CLAUDE_SUB_RUNNING_S = 120.0
+MAX_PARENT_SCAN = 30
+MAX_LOG_BYTES = 250_000
+REFRESH_INTERVAL_S = 1.5
+
+# High-contrast misty forest glass palette
+C_PRIMARY = "#f8fafc"
+C_TASKS_TEXT = "#f1f5f9"
+C_SECONDARY = "#cbd5e1"
+C_MUTED = "#94a3b8"
+C_EMERALD = "#34d399"
+C_GOLD = "#fbbf24"
+C_GLACIER = "#7dd3fc"
+C_ROSE = "#fb7185"
+C_BAR_EMPTY = "#334155"
+
+
+@dataclass
+class AgentEntry:
+    uid: str
+    squad: str  # "agy" | "claude" | "review" | "csub" | "local"
+    title: str
+    subtitle: str
+    status: str
+    hp_pct: float | None = None
+    context_pct: float = 0.0
+    tokens: int = 0
+    max_tokens: int = DEFAULT_CTX_WINDOW  # real model window
+    budget_tokens: int = DEFAULT_CONTEXT_BUDGET_TOKENS
+    warn_tokens: int = DEFAULT_CONTEXT_WARN_TOKENS
+    model: str = ""
+    brief: str = ""
+    repo: str = ""
+    branch: str = ""
+    base_branch: str = ""
+    worktree: str = ""
+    source_path: Path | None = None
+    mtime: float = 0.0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+def _unwrap_json_str(val: Any) -> str:
+    """Unwrap double-encoded JSON strings from transcript tool_call args."""
+    if not isinstance(val, str):
+        return "" if val is None else str(val)
+    s = val.strip()
+    if not s:
+        return ""
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("{") and s.endswith("}")) or (
+        s.startswith("[") and s.endswith("]")
+    ):
+        try:
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                return decoded
+            return json.dumps(decoded, ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
+    return val
+
+
+def _load_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _read_tail_text(path: Path, max_bytes: int = MAX_LOG_BYTES) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+                raw = f.read()
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+                return "... [earlier output truncated] ...\n" + raw.decode("utf-8", errors="replace")
+            return f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _extract_system_message_prompt(content: str) -> str:
+    """Extract the task content from a subagent's initial SYSTEM_MESSAGE."""
+    if not content:
+        return ""
+    m = re.search(r"content=(.*?)(?:\n</SYSTEM_MESSAGE>|$)", content, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, flags=re.DOTALL)
+    if m2:
+        return m2.group(1).strip()
+    return content.strip()
+
+
+def _scan_parent_subagent_metadata(transcript_paths: list[Path]) -> dict[str, dict[str, str]]:
+    """Cross-reference parent transcripts' invoke_subagent calls and manage_subagents listings."""
+    meta: dict[str, dict[str, str]] = {}
+
+    for tpath in transcript_paths:
+        parent_id = tpath.parent.parent.parent.name
+        try:
+            text = tpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "invoke_subagent" not in text and "manage_subagents" not in text:
+            continue
+
+        pending_invokes: list[dict[str, str]] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                step = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(step, dict):
+                continue
+
+            stype = step.get("type")
+            if stype == "PLANNER_RESPONSE":
+                tcalls = step.get("tool_calls") or []
+                if isinstance(tcalls, list):
+                    for tc in tcalls:
+                        if not isinstance(tc, dict):
+                            continue
+                        if tc.get("name") == "invoke_subagent":
+                            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                            pending_invokes.append(
+                                {
+                                    "role": _unwrap_json_str(args.get("Role", "")).strip(),
+                                    "type_name": _unwrap_json_str(args.get("TypeName", "")).strip(),
+                                    "prompt": _unwrap_json_str(args.get("Prompt", "")).strip(),
+                                    "parent_id": parent_id,
+                                }
+                            )
+            elif stype == "GENERIC":
+                content = str(step.get("content") or "")
+                if "Created the following subagent:" in content:
+                    m = re.search(r'"conversationId"\s*:\s*"([^"]+)"', content)
+                    if m:
+                        cid = m.group(1)
+                        info = pending_invokes.pop(0) if pending_invokes else {}
+                        existing = meta.get(cid, {})
+                        meta[cid] = {
+                            "role": info.get("role") or existing.get("role", ""),
+                            "type_name": info.get("type_name") or existing.get("type_name", ""),
+                            "prompt": info.get("prompt") or existing.get("prompt", ""),
+                            "parent_id": info.get("parent_id") or existing.get("parent_id", parent_id),
+                        }
+                elif "active subagent(s):" in content:
+                    m_list = re.search(r"(\[\{.*?\}\])", content, flags=re.DOTALL)
+                    if m_list:
+                        try:
+                            items = json.loads(m_list.group(1))
+                            if isinstance(items, list):
+                                for item in items:
+                                    if isinstance(item, dict) and item.get("conversationId"):
+                                        cid = str(item["conversationId"])
+                                        existing = meta.get(cid, {})
+                                        meta[cid] = {
+                                            "role": str(item.get("role") or existing.get("role", "")),
+                                            "type_name": str(item.get("type") or existing.get("type_name", "")),
+                                            "prompt": existing.get("prompt", ""),
+                                            "parent_id": existing.get("parent_id", parent_id),
+                                        }
+                        except json.JSONDecodeError:
+                            pass
+    return meta
+
+
+def budget_math(tokens: int, budget_tokens: int) -> tuple[float, float]:
+    """Return (percent of budget used, HP = percent of budget remaining), HP clamped to 0..100."""
+    if budget_tokens <= 0:
+        return 0.0, 100.0
+    used_pct = tokens / budget_tokens * 100.0
+    return used_pct, max(0.0, min(100.0, 100.0 - used_pct))
+
+
+def discover_agy_subagents(
+    ctx_window: int = DEFAULT_CTX_WINDOW,
+    budget: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
+    warn: int = DEFAULT_CONTEXT_WARN_TOKENS,
+) -> list[AgentEntry]:
+    if not AGY_BRAIN_DIR.is_dir():
+        return []
+
+    candidates: list[tuple[float, Path]] = []
+    try:
+        paths = list(AGY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"))
+    except OSError:
+        return []
+    for p in paths:
+        try:
+            st = p.stat()
+            candidates.append((st.st_mtime, p))
+        except OSError:
+            continue
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    scan_paths = [p for _, p in candidates[:MAX_PARENT_SCAN]]
+    meta_map = _scan_parent_subagent_metadata(scan_paths)
+
+    now = time.time()
+    entries: list[AgentEntry] = []
+
+    for mtime, tpath in candidates[:MAX_PARENT_SCAN]:
+        conv_id = tpath.parent.parent.parent.name
+        is_known_subagent = conv_id in meta_map
+
+        first_step: dict[str, Any] | None = None
+        last_planner: dict[str, Any] | None = None
+        last_tool_names: list[str] = []
+        sent_message = False
+        step_count = 0
+
+        try:
+            with tpath.open("r", encoding="utf-8", errors="replace") as f:
+                for raw_line in f:
+                    raw_line = raw_line.strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        step = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(step, dict):
+                        continue
+                    step_count += 1
+                    if first_step is None:
+                        first_step = step
+                    if step.get("type") == "PLANNER_RESPONSE":
+                        last_planner = step
+                        tcalls = step.get("tool_calls") or []
+                        if isinstance(tcalls, list) and tcalls:
+                            names = [str(tc.get("name") or "") for tc in tcalls if isinstance(tc, dict)]
+                            last_tool_names = names
+                            if "send_message" in names:
+                                sent_message = True
+        except OSError:
+            continue
+
+        is_sys_subagent = bool(
+            first_step
+            and first_step.get("type") == "SYSTEM_MESSAGE"
+            and "sender=" in str(first_step.get("content") or "")
+        )
+        if not is_known_subagent and not is_sys_subagent:
+            continue
+
+        info = meta_map.get(conv_id, {})
+        role = info.get("role") or f"sub-{conv_id[:6]}"
+        type_name = info.get("type_name") or "subagent"
+        prompt = info.get("prompt") or (
+            _extract_system_message_prompt(str(first_step.get("content") or "")) if first_step else ""
+        )
+
+        model = ""
+        tokens = 0
+        if last_planner:
+            model = str(last_planner.get("model") or "")
+            in_tok = int(last_planner.get("input_tokens") or 0)
+            cache_tok = int(last_planner.get("cache_read_tokens") or 0)
+            out_tok = int(last_planner.get("output_tokens") or 0)
+            tokens = in_tok + cache_tok + out_tok
+
+        context_pct, hp_pct = budget_math(tokens, budget)
+
+        last_was_send = "send_message" in last_tool_names or (
+            sent_message and last_planner is not None and not last_planner.get("tool_calls")
+        )
+        if (now - mtime) <= 60.0 and not last_was_send:
+            status = "running"
+        elif last_was_send or sent_message:
+            status = "done"
+        else:
+            status = "idle"
+
+        prompt_preview = " ".join(prompt.split())[:42] if prompt else conv_id[:12]
+        subtitle = f"{type_name} · {prompt_preview}" if type_name else prompt_preview
+
+        entries.append(
+            AgentEntry(
+                uid=f"agy:{conv_id}",
+                squad="agy",
+                title=role,
+                subtitle=subtitle,
+                status=status,
+                hp_pct=hp_pct,
+                context_pct=context_pct,
+                tokens=tokens,
+                max_tokens=ctx_window,
+                budget_tokens=budget,
+                warn_tokens=warn,
+                model=model,
+                brief=prompt,
+                source_path=tpath,
+                mtime=mtime,
+                extra={
+                    "conv_id": conv_id,
+                    "type_name": type_name,
+                    "parent_id": info.get("parent_id", ""),
+                    "steps": step_count,
+                },
+            )
+        )
+        if len(entries) >= MAX_AGY_SUBAGENTS:
+            break
+
+    return entries
+
+
+def discover_claude_workers(
+    ctx_window: int = DEFAULT_CTX_WINDOW,
+    budget: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
+    warn: int = DEFAULT_CONTEXT_WARN_TOKENS,
+) -> list[AgentEntry]:
+    ledger = _load_json_safe(LEDGER_FILE)
+    tasks = ledger.get("tasks")
+    if not isinstance(tasks, dict):
+        return []
+
+    now = time.time()
+    entries: list[AgentEntry] = []
+
+    for task_id, t in tasks.items():
+        if not isinstance(t, dict):
+            continue
+        live_log = LOGS_DIR / f"{task_id}.live.log"
+        mtime = 0.0
+        log_running = False
+        if live_log.is_file():
+            try:
+                mtime = live_log.stat().st_mtime
+                if (now - mtime) <= 30.0:
+                    tail = _read_tail_text(live_log, max_bytes=2048).strip()
+                    last_line = tail.splitlines()[-1] if tail else ""
+                    if not last_line.startswith("[result]"):
+                        log_running = True
+            except OSError:
+                pass
+
+        raw_status = str(t.get("status") or "in_review")
+        if log_running and raw_status not in ("merged", "cleaned", "paused_ctx"):
+            status = "running"
+        else:
+            status = raw_status
+
+        if mtime == 0.0 and t.get("updated_at"):
+            try:
+                mtime = datetime.fromisoformat(str(t["updated_at"])).timestamp()
+            except ValueError:
+                mtime = 0.0
+
+        tokens = int(t.get("last_context_tokens") or 0)
+        task_budget = int(t.get("context_budget_tokens") or budget)
+        context_pct, hp_pct = budget_math(tokens, task_budget)
+        max_tokens = int(t.get("context_window_tokens") or ctx_window)
+        repo = str(t.get("repo") or "")
+        branch = str(t.get("branch") or "")
+        slug = branch.removeprefix("orch/") if branch else task_id
+        turns = int(t.get("turns") or 0)
+        relays = int(t.get("relays") or 0)
+        if repo:
+            subtitle = f"{repo} · t{turns} · r{relays}" if relays > 0 else f"{repo} · t{turns}"
+        else:
+            subtitle = f"{task_id} · r{relays}" if relays > 0 else task_id
+
+        entries.append(
+            AgentEntry(
+                uid=f"claude:{task_id}",
+                squad="claude",
+                title=slug,
+                subtitle=subtitle,
+                status=status,
+                hp_pct=hp_pct,
+                context_pct=context_pct,
+                tokens=tokens,
+                max_tokens=max_tokens,
+                budget_tokens=task_budget,
+                warn_tokens=min(warn, task_budget),
+                model=str(t.get("model") or t.get("agent") or "claude"),
+                brief=str(t.get("brief") or ""),
+                repo=repo,
+                branch=branch,
+                base_branch=str(t.get("base_branch") or "main"),
+                worktree=str(t.get("worktree") or ""),
+                source_path=live_log if live_log.is_file() else None,
+                mtime=mtime,
+                extra={
+                    "task_id": task_id,
+                    "issue": t.get("issue"),
+                    "turns": turns,
+                    "relays": relays,
+                    "cost": float(t.get("total_cost_usd") or 0.0),
+                    "needs_reset": bool(t.get("needs_reset")),
+                    "last_handoff": str(t.get("last_handoff") or ""),
+                    "updated_at": str(t.get("updated_at") or ""),
+                },
+            )
+        )
+
+    status_rank = {"running": 0, "paused_ctx": 1, "in_review": 2, "error": 3, "pr_open": 4, "merged": 5, "cleaned": 6}
+    entries.sort(key=lambda e: (status_rank.get(e.status, 9), -e.mtime))
+    return entries
+
+
+def _claude_sub_tail_info(path: Path) -> dict[str, Any]:
+    """Read the file tail and return latest assistant usage/model plus first-seen cwd/session."""
+    info: dict[str, Any] = {"tokens": 0, "model": "", "cwd": "", "session": ""}
+    for line in _read_tail_text(path).splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        info["cwd"] = str(ev.get("cwd") or info["cwd"])
+        info["session"] = str(ev.get("sessionId") or info["session"])
+        if ev.get("type") != "assistant":
+            continue
+        msg = ev.get("message")
+        if not isinstance(msg, dict):
+            continue
+        usage = msg.get("usage")
+        if isinstance(usage, dict):
+            tok = sum(
+                int(usage.get(k) or 0)
+                for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            )
+            if tok > 0:
+                info["tokens"] = tok  # later lines overwrite earlier (streaming repeats)
+        if msg.get("model"):
+            info["model"] = str(msg["model"])
+    return info
+
+
+def discover_claude_subagents(
+    ctx_window: int = DEFAULT_CTX_WINDOW,
+    budget: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
+    warn: int = DEFAULT_CONTEXT_WARN_TOKENS,
+) -> list[AgentEntry]:
+    """In-process Claude Code subagents (Agent tool): ~/.claude/projects/*/*/subagents/agent-*.jsonl."""
+    if not CLAUDE_PROJECTS_DIR.is_dir():
+        return []
+
+    now = time.time()
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for proj in os.scandir(CLAUDE_PROJECTS_DIR):
+            try:
+                if not proj.is_dir():
+                    continue
+                for sess in os.scandir(proj.path):
+                    sub_dir = os.path.join(sess.path, "subagents")
+                    try:
+                        # New agent files bump the subagents/ dir mtime; skip long-dead sessions cheaply.
+                        if now - os.stat(sub_dir).st_mtime > CLAUDE_SUB_DIR_HORIZON_S:
+                            continue
+                        for f in os.scandir(sub_dir):
+                            if f.name.startswith("agent-") and f.name.endswith(".jsonl"):
+                                mt = f.stat().st_mtime
+                                if now - mt <= CLAUDE_SUB_WINDOW_S:
+                                    candidates.append((mt, Path(f.path)))
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    entries: list[AgentEntry] = []
+    home = str(Path.home())
+    for mtime, path in candidates[:MAX_CLAUDE_SUBAGENTS]:
+        agent_id = path.stem.removeprefix("agent-")
+        meta = _load_json_safe(path.with_name(f"{path.stem}.meta.json"))
+        info = _claude_sub_tail_info(path)
+
+        finished = meta.get("finished") is True
+        if finished:
+            status = "done"
+        elif (now - mtime) < CLAUDE_SUB_RUNNING_S:
+            status = "running"
+        else:
+            status = "idle"
+
+        agent_type = str(meta.get("agentType") or "agent")
+        desc = " ".join(str(meta.get("description") or "").split())
+        title = f"{agent_type}: {desc}" if desc else agent_type
+
+        cwd = info["cwd"]
+        if cwd and Path(cwd).resolve() == (HUB_DIR).resolve():
+            parent_name = "orchestrator"
+        elif cwd:
+            parent_name = Path(cwd).name or ("~" if cwd == home else cwd)
+        else:
+            parent_name = path.parent.parent.parent.name  # encoded project dir fallback
+        session = info["session"] or path.parent.parent.name
+        parent = f"{parent_name} · {session[:8]}"
+
+        # meta.model is sometimes an alias ("sonnet"); prefer a full model id when available.
+        meta_model = str(meta.get("model") or "")
+        model = meta_model if meta_model.startswith("claude-") else (info["model"] or meta_model)
+
+        tokens = int(info["tokens"])
+        context_pct, hp_pct = budget_math(tokens, budget)
+
+        entries.append(
+            AgentEntry(
+                uid=f"csub:{agent_id}",
+                squad="csub",
+                title=title,
+                subtitle=parent,
+                status=status,
+                hp_pct=hp_pct,
+                context_pct=context_pct,
+                tokens=tokens,
+                max_tokens=ctx_window,
+                budget_tokens=budget,
+                warn_tokens=warn,
+                model=model,
+                brief=desc,
+                repo=parent,
+                source_path=path,
+                mtime=mtime,
+                extra={"agent_id": agent_id, "agent_type": agent_type, "parent_session": session, "cwd": cwd},
+            )
+        )
+    return entries
+
+
+def _parse_review_verdict(text: str) -> str:
+    for line in text.splitlines()[:25]:
+        cleaned = re.sub(r"[*`#_:\-]+", " ", line).strip().upper()
+        if not cleaned:
+            continue
+        for verdict in ("CHANGES_REQUESTED", "BLOCKED", "APPROVE"):
+            if re.search(rf"\b{verdict}\b", cleaned):
+                return verdict
+    return "UNKNOWN"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_review_live_running(live_log: Path, now: float) -> tuple[bool, float]:
+    try:
+        mtime = live_log.stat().st_mtime
+    except OSError:
+        return False, 0.0
+
+    tail = _read_tail_text(live_log, max_bytes=4096)
+    non_empty = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    if non_empty and non_empty[-1].startswith("[result]"):
+        return False, mtime
+
+    pid_alive = False
+    try:
+        with live_log.open("r", encoding="utf-8", errors="replace") as f:
+            first_line = f.readline().strip()
+        if first_line.startswith("[start]"):
+            m_pid = re.search(r"\bpid=(\d+)\b", first_line)
+            if m_pid:
+                pid_alive = _is_pid_alive(int(m_pid.group(1)))
+    except OSError:
+        pass
+
+    return (pid_alive or (now - mtime) <= 60.0), mtime
+
+
+def discover_reviewers() -> list[AgentEntry]:
+    if not LOGS_DIR.is_dir():
+        return []
+
+    ledger_tasks = _load_json_safe(LEDGER_FILE).get("tasks") or {}
+    grouped: dict[str, dict[str, Path]] = {}
+
+    for p in LOGS_DIR.glob("*-review-*.live.log"):
+        stem = p.name.removesuffix(".live.log")
+        grouped.setdefault(stem, {})["live"] = p
+
+    for p in LOGS_DIR.glob("*-review-*.md"):
+        stem = p.name.removesuffix(".md")
+        grouped.setdefault(stem, {})["md"] = p
+
+    now = time.time()
+    entries: list[AgentEntry] = []
+
+    for stem, paths in grouped.items():
+        live_log = paths.get("live")
+        md_path = paths.get("md")
+
+        m = re.match(r"^(?P<task_id>.+)-review-(?P<reviewer>codex|cursor)-(?P<num>\d+)$", stem)
+        if m:
+            task_id = m.group("task_id")
+            reviewer = m.group("reviewer")
+            rev_num = m.group("num")
+        else:
+            parts = stem.split("-review-", 1)
+            task_id = parts[0]
+            reviewer = parts[1] if len(parts) > 1 else "reviewer"
+            rev_num = "1"
+
+        task_info = ledger_tasks.get(task_id, {}) if isinstance(ledger_tasks, dict) else {}
+
+        is_running = False
+        live_mtime = 0.0
+        if live_log is not None:
+            is_running, live_mtime = _is_review_live_running(live_log, now)
+
+        if is_running and live_log is not None:
+            entries.append(
+                AgentEntry(
+                    uid=f"review:{stem}",
+                    squad="review",
+                    title=f"{task_id}",
+                    subtitle=f"{reviewer} #{rev_num} · RUNNING",
+                    status="running",
+                    hp_pct=None,
+                    model=reviewer,
+                    brief=str(task_info.get("brief") or f"{reviewer.title()} review #{rev_num} for {task_id}"),
+                    repo=str(task_info.get("repo") or ""),
+                    branch=str(task_info.get("branch") or ""),
+                    base_branch=str(task_info.get("base_branch") or "main"),
+                    worktree=str(task_info.get("worktree") or ""),
+                    source_path=live_log,
+                    mtime=live_mtime,
+                    extra={
+                        "task_id": task_id,
+                        "reviewer": reviewer,
+                        "review_num": rev_num,
+                        "verdict": "RUNNING",
+                    },
+                )
+            )
+            continue
+
+        if md_path is None:
+            continue
+
+        try:
+            md_mtime = md_path.stat().st_mtime
+        except OSError:
+            continue
+
+        try:
+            head_text = md_path.read_text(encoding="utf-8", errors="replace")[:4000]
+        except OSError:
+            head_text = ""
+
+        verdict = _parse_review_verdict(head_text)
+        status_map = {
+            "APPROVE": "approve",
+            "CHANGES_REQUESTED": "changes_requested",
+            "BLOCKED": "blocked",
+        }
+        status = status_map.get(verdict, "done")
+
+        entries.append(
+            AgentEntry(
+                uid=f"review:{stem}",
+                squad="review",
+                title=f"{task_id}",
+                subtitle=f"{reviewer} #{rev_num} · {verdict}",
+                status=status,
+                hp_pct=None,
+                model=reviewer,
+                brief=str(task_info.get("brief") or f"{reviewer.title()} review #{rev_num} for {task_id}"),
+                repo=str(task_info.get("repo") or ""),
+                branch=str(task_info.get("branch") or ""),
+                base_branch=str(task_info.get("base_branch") or "main"),
+                worktree=str(task_info.get("worktree") or ""),
+                source_path=md_path,
+                mtime=md_mtime,
+                extra={
+                    "task_id": task_id,
+                    "reviewer": reviewer,
+                    "review_num": rev_num,
+                    "verdict": verdict,
+                },
+            )
+        )
+
+    entries.sort(key=lambda e: (0 if e.status == "running" else 1, -e.mtime))
+    return entries[:25]
+
+
+def discover_local_agents(
+    ctx_window: int = DEFAULT_CTX_WINDOW,
+    budget: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
+    warn: int = DEFAULT_CONTEXT_WARN_TOKENS,
+) -> list[AgentEntry]:
+    """ask-local runs: state/local/runs/<run_id>.jsonl holds one start and one end record."""
+    now = time.time()
+    candidates: list[tuple[float, Path]] = []
+    try:
+        for f in os.scandir(LOCAL_RUNS_DIR):
+            if not f.name.endswith(".jsonl"):
+                continue
+            try:
+                mt = f.stat().st_mtime
+            except OSError:
+                continue
+            if now - mt <= LOCAL_WINDOW_S:
+                candidates.append((mt, Path(f.path)))
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    entries: list[AgentEntry] = []
+    for mtime, path in candidates[:MAX_LOCAL_RUNS]:
+        start: dict[str, Any] = {}
+        end: dict[str, Any] = {}
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("event") == "start":
+                start = rec
+            elif rec.get("event") == "end":
+                end = rec
+        if not start:
+            continue
+
+        if end:
+            status = "done" if end.get("status") == "ok" else "error"
+        else:
+            try:
+                alive = _is_pid_alive(int(start.get("pid") or 0))
+            except (TypeError, ValueError):
+                alive = False
+            status = "running" if alive else "error"
+
+        prompt = " ".join(str(start.get("prompt") or "").split())
+        tokens = int(end.get("prompt_tokens") or 0) + int(end.get("completion_tokens") or 0)
+        context_pct, hp_pct = budget_math(tokens, budget)
+        cwd = str(start.get("cwd") or "")
+        caller = str(start.get("caller") or "") or "?"
+        run_id = str(start.get("run_id") or path.stem)
+        entries.append(
+            AgentEntry(
+                uid=f"local:{run_id}",
+                squad="local",
+                title=f"local: {_truncate(prompt, 60)}",
+                subtitle=f"from {caller} · {Path(cwd).name or '~'}",
+                status=status,
+                hp_pct=hp_pct,
+                context_pct=context_pct,
+                tokens=tokens,
+                max_tokens=ctx_window,
+                budget_tokens=budget,
+                warn_tokens=warn,
+                model=str(start.get("model") or ""),
+                brief=prompt,
+                repo=Path(cwd).name,
+                source_path=path,
+                mtime=mtime,
+                extra={
+                    "run_id": run_id,
+                    "caller": caller,
+                    "cwd": cwd,
+                    "reply": str(end.get("reply") or ""),
+                    "error": str(end.get("error") or ""),
+                },
+            )
+        )
+    return entries
+
+
+def _agent_card_type(entry: AgentEntry) -> str:
+    if entry.squad == "claude":
+        return "claude"
+    if entry.squad == "csub":
+        return "claude-sub"
+    if entry.squad == "local":
+        return "local"
+    if entry.squad == "review":
+        rev = str(entry.extra.get("reviewer") or "").lower()
+        if rev in ("codex", "cursor"):
+            return rev
+        return "review"
+    return "agy-sub"
+
+
+def _compact_status(status: str) -> tuple[str, str]:
+    """Return compact card badge (symbol_text, hex_color)."""
+    if status == "running":
+        return ("● run", C_EMERALD)
+    if status == "paused_ctx":
+        return ("⏸ ctx", C_GOLD)
+    if status in ("done", "merged", "approve", "cleaned"):
+        return ("✓ done", C_EMERALD)
+    if status in ("error", "blocked"):
+        return ("✗ err", C_ROSE)
+    if status == "changes_requested":
+        return ("✗ err", C_GOLD)
+    return ("· idle", C_MUTED)
+
+
+def _hp_color(tokens: int, budget_tokens: int, warn_tokens: int) -> str:
+    if budget_tokens > 0 and tokens >= budget_tokens:
+        return C_ROSE
+    if tokens >= warn_tokens:
+        return C_GOLD
+    return C_EMERALD
+
+
+def _format_tokens_k(tokens: int) -> str:
+    if tokens >= 1_000_000:
+        val = tokens / 1_000_000
+        return f"{val:.1f}M"
+    if tokens >= 1_000:
+        return f"{round(tokens / 1_000)}k"
+    return str(tokens)
+
+
+def _short_model(model: str, squad: str) -> str:
+    m = (model or "").strip().lower()
+    if not m:
+        if squad == "local":
+            return "local"
+        return "agy" if squad == "agy" else ("claude" if squad in ("claude", "csub") else "rev")
+    m = re.sub(r"^models/", "", m)
+    m = re.sub(r"^anthropic\.", "", m)
+    m = re.sub(r"-\d{8}$", "", m)
+    replacements = (
+        ("claude-sonnet-", "sonnet-"),
+        ("claude-opus-", "opus-"),
+        ("claude-haiku-", "haiku-"),
+        ("claude-code", "claude"),
+        ("gemini-", "gem-"),
+    )
+    for src, dst in replacements:
+        if m.startswith(src):
+            m = dst + m[len(src) :]
+            break
+    return m[:9]
+
+
+def _truncate(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    if width <= 1:
+        return text[:width]
+    return text[: width - 1] + "…"
+
+
+def _render_card_body(entry: AgentEntry, is_focused: bool, is_opened: bool) -> Text:
+    """Render ultra-clean 3-line RPG party card body."""
+    out = Text(no_wrap=True, overflow="crop")
+    badge_text, badge_color = _compact_status(entry.status)
+
+    # Line 1: > 󰮯 <short_name> · <status>
+    if is_opened:
+        out.append("> ", style=f"bold {C_EMERALD}")
+    elif is_focused:
+        out.append("> ", style=f"bold {C_GOLD}")
+    else:
+        out.append("  ", style=C_MUTED)
+
+    icon_color = C_EMERALD if is_opened else (C_GOLD if is_focused else C_GLACIER)
+    out.append("󰮯 ", style=icon_color)
+
+    # Reserve space for " · " + badge_text (approx 9 chars) + prefix (4 chars) within ~28 cols
+    name_max = max(8, 28 - 4 - 3 - len(badge_text))
+    short_name = _truncate(entry.title, name_max)
+    name_style = f"bold {C_PRIMARY}" if (is_focused or is_opened) else C_PRIMARY
+    out.append(short_name, style=name_style)
+    out.append(" · ", style=C_MUTED)
+    out.append(badge_text, style=f"bold {badge_color}" if entry.status == "running" else badge_color)
+    out.append("\n")
+
+    # Line 2: ♥HP <rem>/<max>   󰍛 <model>
+    short_mod = _short_model(entry.model, entry.squad)
+    if entry.hp_pct is not None:
+        hp_str = f"{_format_tokens_k(entry.tokens)}/{_format_tokens_k(entry.budget_tokens)}"
+        hp_col = _hp_color(entry.tokens, entry.budget_tokens, entry.warn_tokens)
+        out.append("♥HP ", style=f"bold {hp_col}")
+        out.append(hp_str, style=hp_col)
+    else:
+        verdict = str(entry.extra.get("verdict") or "REV")
+        hp_col = C_EMERALD if verdict == "APPROVE" else (C_GOLD if verdict == "CHANGES_REQUESTED" else C_ROSE)
+        out.append("♥HP ", style=C_MUTED)
+        out.append("--/--", style=C_MUTED)
+
+    out.append("  󰍛 ", style=C_MUTED)
+    out.append(short_mod, style=C_SECONDARY)
+    out.append("\n")
+
+    # Line 3: thin crisp progress bar
+    bar_width = 27
+    if entry.hp_pct is not None:
+        filled = round(max(0.0, min(100.0, entry.hp_pct)) / 100.0 * bar_width)
+        bar_col = _hp_color(entry.tokens, entry.budget_tokens, entry.warn_tokens)
+        out.append("━" * filled, style=bar_col)
+        out.append("░" * (bar_width - filled), style=C_BAR_EMPTY)
+    else:
+        verdict = str(entry.extra.get("verdict") or "")
+        if verdict == "APPROVE":
+            out.append("━" * bar_width, style=C_EMERALD)
+        elif verdict == "CHANGES_REQUESTED":
+            out.append("━" * (bar_width // 2), style=C_GOLD)
+            out.append("░" * (bar_width - bar_width // 2), style=C_BAR_EMPTY)
+        elif verdict == "BLOCKED":
+            out.append("━" * 4, style=C_ROSE)
+            out.append("░" * (bar_width - 4), style=C_BAR_EMPTY)
+        else:
+            out.append("░" * bar_width, style=C_BAR_EMPTY)
+
+    return out
+
+
+class AgentCard(Static):
+    """Clickable, self-contained bordered RPG party card for a single agent."""
+
+    class Selected(Message):
+        def __init__(self, uid: str) -> None:
+            super().__init__()
+            self.uid = uid
+
+    def __init__(self, entry: AgentEntry, is_focused: bool = False, is_opened: bool = False) -> None:
+        super().__init__(classes="agent-card")
+        self.uid = entry.uid
+        self.update_entry(entry, is_focused=is_focused, is_opened=is_opened)
+
+    def update_entry(self, entry: AgentEntry, is_focused: bool, is_opened: bool) -> None:
+        self.uid = entry.uid
+        self.border_title = _agent_card_type(entry)
+        self.set_class(is_focused, "focused")
+        self.set_class(is_opened, "opened")
+        self.set_class(entry.status == "running", "running")
+        self.update(_render_card_body(entry, is_focused=is_focused, is_opened=is_opened))
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Selected(self.uid))
+
+
+def _shorten_paths_to_basenames(text: str) -> str:
+    """Replace absolute and multi-segment file paths with basenames only (leave URLs intact)."""
+    if not text:
+        return ""
+
+    def _repl(match: re.Match[str]) -> str:
+        full = match.group(0)
+        if full.startswith(("http://", "https://")):
+            return full
+        name = Path(full).name
+        return name if name else full
+
+    # Absolute paths (/Users/..., /tmp/..., ~/...)
+    text = re.sub(r"(?<![A-Za-z0-9_:/])(?:/Users/|/tmp/|/var/|/opt/|/etc/|~/)[A-Za-z0-9._\-/]+", _repl, text)
+    # Multi-segment relative file paths with a file extension (e.g. src/casmi26/cli.py)
+    text = re.sub(r"(?<![A-Za-z0-9_:/])(?:[A-Za-z0-9._\-]+/)+[A-Za-z0-9._\-]+\.[A-Za-z0-9]{1,8}\b", _repl, text)
+    return text
+
+
+def _strip_code_fences(text: str) -> str:
+    """Replace multi-line fenced code blocks with a 1-line `(code snippet)` note."""
+    if "```" not in text:
+        return text
+    return re.sub(r"```[^\n]*\n.*?```", "(code snippet)", text, flags=re.DOTALL)
+
+
+def _clean_prose(text: str) -> str:
+    """Strip code fences, XML/system wrappers, raw timestamps, and full paths for clean English prose."""
+    if not text:
+        return ""
+    s = _extract_system_message_prompt(text)
+    s = _strip_code_fences(s)
+    s = re.sub(
+        r"</?(?:USER_REQUEST|SYSTEM_MESSAGE|RULE(?:\[[^\]]*\])?|subagent_reminder|messaging|artifacts|guidelines|communication_style|skills|user_rules|cli_overrides|user_information|terminal_sandbox|slash_commands|subagents|conversation_transcript|identity)>",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"^\s*\[Message\]\s+timestamp=\S+\s+sender=\S+(?:\s+priority=\S+)?\s+content=", "", s)
+    s = re.sub(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+", "", s, flags=re.MULTILINE)
+    s = _shorten_paths_to_basenames(s)
+    s = re.sub(r"`([^`\n]{1,80})`", r"\1", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _basename_from_arg(val: Any) -> str:
+    raw = _unwrap_json_str(val).strip()
+    if not raw:
+        return ""
+    return Path(raw).name or raw
+
+
+def _friendly_command_narration(cmd: str, summary: str = "") -> str:
+    """Translate a shell command or toolSummary into clear plain English."""
+    clean_sum = _shorten_paths_to_basenames(summary.strip())
+    if clean_sum:
+        low = clean_sum.lower()
+        if low.startswith(("running ", "checking ", "testing ", "building ", "verifying ", "installing ", "updating ", "inspecting ", "listing ")):
+            return clean_sum
+        return f"Running {clean_sum[0].lower() + clean_sum[1:]}" if len(clean_sum) > 1 else f"Running {clean_sum}"
+
+    c = _shorten_paths_to_basenames(cmd.replace("\n", " ").strip())
+    low = c.lower()
+    if not c:
+        return "Running command"
+    if "pytest" in low:
+        return "Running tests (pytest)"
+    if "ruff" in low:
+        return "Running linter (ruff)"
+    if "mypy" in low or "pyright" in low:
+        return "Running type checker"
+    if "py_compile" in low:
+        return "Checking Python syntax"
+    if "bash -n" in low:
+        return "Checking shell script syntax"
+    if "git commit" in low:
+        return "Committing changes"
+    if "git push" in low:
+        return "Pushing branch to remote"
+    if "git diff" in low or "git status" in low or "git log" in low:
+        return "Checking git status and diff"
+    if re.search(r"\b(grep|rg)\b", low):
+        return "Searching codebase"
+    if "sed -i" in low:
+        return "Updating file in place"
+    if re.search(r"\b(sed -n|head|tail|cat)\b", low):
+        return "Inspecting file contents"
+    return f"Running {_truncate(c, 70)}"
+
+
+def _format_tool_call_human(name: str, args: dict[str, Any]) -> tuple[str, str]:
+    """Return (plain_english_sentence, hex_color) for a tool call — never raw JSON or full paths."""
+    lname = (name or "tool").strip().lower()
+
+    if lname in ("read_file", "read", "view_file"):
+        fname = _basename_from_arg(args.get("Path") or args.get("file_path") or args.get("path") or "")
+        return (f"📖 Reading {fname or 'file'} to inspect code", C_GLACIER)
+
+    if lname in ("edit_file", "edit", "multiedit", "replace_file_content", "multi_replace_file_content"):
+        fname = _basename_from_arg(args.get("Path") or args.get("file_path") or args.get("TargetFile") or args.get("path") or "")
+        return (f"✏️  Updating {fname or 'file'}", C_GOLD)
+
+    if lname in ("write_file", "write", "write_to_file"):
+        fname = _basename_from_arg(args.get("Path") or args.get("file_path") or args.get("TargetFile") or args.get("path") or "")
+        return (f"📝 Writing {fname or 'file'}", C_EMERALD)
+
+    if lname in ("run_command", "bash"):
+        summary = _unwrap_json_str(args.get("toolSummary") or args.get("description") or "").strip()
+        cmd = _unwrap_json_str(args.get("CommandLine") or args.get("command") or "").strip()
+        return (f"⚡ {_friendly_command_narration(cmd, summary)}", C_GOLD)
+
+    if lname in ("invoke_subagent", "agent", "task"):
+        role = _unwrap_json_str(args.get("Role") or args.get("description") or "subagent").strip()
+        return (f"🤖 Asking {role} to help", C_GLACIER)
+
+    if lname == "send_message":
+        msg = _clean_prose(_unwrap_json_str(args.get("Message") or ""))
+        return (f"💬 Finished and reported back: {_truncate(msg, 120)}" if msg else "💬 Finished and reported back", C_EMERALD)
+
+    if lname in ("search_web", "grep", "grep_search", "glob", "find_by_name", "websearch"):
+        q = _shorten_paths_to_basenames(
+            _unwrap_json_str(
+                args.get("query") or args.get("Query") or args.get("pattern") or args.get("Pattern") or ""
+            ).strip()
+        )
+        return (f'🔍 Searching for "{_truncate(q, 55)}"' if q else "🔍 Searching codebase", C_SECONDARY)
+
+    if lname in ("todowrite", "taskcreate", "taskupdate", "update_steps"):
+        return ("☑️  Updating task checklist", C_EMERALD)
+
+    detail = ""
+    for key in ("Path", "file_path", "CommandLine", "Action", "query", "Title", "Description"):
+        if key in args:
+            val = _shorten_paths_to_basenames(_unwrap_json_str(args[key]).replace("\n", " ").strip())
+            if val and not (val.startswith("{") or val.startswith("[")):
+                detail = _truncate(val, 65)
+                break
+    pretty_name = name.replace("_", " ").capitalize()
+    return (f"🔧 {pretty_name}" + (f": {detail}" if detail else ""), C_SECONDARY)
+
+
+def _extract_error_line(content: str) -> str:
+    """Return a concise error line if a GENERIC tool result clearly failed, else ''."""
+    if not content:
+        return ""
+    lowered = content.lower()
+    if not any(tok in lowered for tok in ("error:", "failed", "exception:", "traceback", "command exited with code")):
+        return ""
+    if "command exited with code 0" in lowered:
+        return ""
+    for ln in content.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        sl = s.lower()
+        if any(tok in sl for tok in ("error", "failed", "exception", "command exited with code")):
+            if "exited with code 0" in sl:
+                continue
+            return _truncate(_shorten_paths_to_basenames(s), 100)
+    return ""
+
+
+def _format_agy_feed(path: Path) -> Text:
+    """Plain, clean English narration for AGY subagents (no raw JSON/XML/code dumps/paths)."""
+    out = Text()
+    if not path.is_file():
+        out.append("Transcript not found.\n", style=C_MUTED)
+        return out
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        out.append(f"❌ Error: {exc}\n", style=C_ROSE)
+        return out
+
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            step = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(step, dict):
+            continue
+
+        stype = step.get("type")
+
+        if stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
+            body = _clean_prose(str(step.get("content") or ""))
+            if not body:
+                continue
+            out.append("USER\n", style=f"bold {C_GLACIER}")
+            snippet = body if len(body) <= 900 else body[:900] + "\n…"
+            out.append(snippet + "\n\n", style=C_PRIMARY)
+
+        elif stype == "PLANNER_RESPONSE":
+            tcalls = step.get("tool_calls") or []
+            if isinstance(tcalls, list) and tcalls:
+                activity_lines: list[tuple[str, str]] = []
+                reports: list[str] = []
+                for tc in tcalls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = str(tc.get("name") or "tool")
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    if name == "send_message":
+                        msg = _clean_prose(_unwrap_json_str(args.get("Message", "")))
+                        if msg:
+                            reports.append(msg)
+                    else:
+                        activity_lines.append(_format_tool_call_human(name, args))
+
+                if activity_lines:
+                    out.append("TOOL\n", style=f"bold {C_GOLD}")
+                    for line_text, line_col in activity_lines:
+                        out.append(f"  {line_text}\n", style=line_col)
+                    out.append("\n")
+
+                for msg in reports:
+                    out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+                    out.append("💬 Finished and reported back:\n", style=f"bold {C_EMERALD}")
+                    snippet = msg if len(msg) <= 1000 else msg[:1000] + "\n…"
+                    out.append(snippet + "\n\n", style=C_PRIMARY)
+
+            content = _clean_prose(str(step.get("content") or ""))
+            if content:
+                out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+                snippet = content if len(content) <= 900 else content[:900] + "\n…"
+                out.append(snippet + "\n\n", style=C_PRIMARY)
+
+        elif stype == "GENERIC":
+            err = _extract_error_line(str(step.get("content") or ""))
+            if err:
+                out.append(f"❌ Error: {err}\n\n", style=f"bold {C_ROSE}")
+
+    if not out.plain:
+        out.append("Waiting for activity…\n", style=C_MUTED)
+    return out
+
+
+def _is_raw_json_line(line: str) -> bool:
+    s = line.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return False
+    try:
+        json.loads(s)
+        return True
+    except json.JSONDecodeError:
+        return False
+
+
+def _claude_turn_files(task_id: str) -> list[Path]:
+    if not task_id or not LOGS_DIR.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for p in LOGS_DIR.glob(f"{task_id}-turn-*.json"):
+        m = re.search(r"-turn-(\d+)\.json$", p.name)
+        num = int(m.group(1)) if m else 0
+        found.append((num, p))
+    found.sort(key=lambda item: item[0])
+    return [p for _, p in found]
+
+
+def _format_claude_tool_line(raw_tool: str) -> tuple[str, str]:
+    """Convert a Claude Code `[tool] ...` log line into plain English."""
+    s = raw_tool.strip()
+    if not s:
+        return ("🔧 Running tool", C_SECONDARY)
+
+    m = re.match(r"^([A-Za-z0-9_\-]+)(?:\s*:\s*|\s+)(.*)$", s)
+    if not m:
+        return _format_tool_call_human(s, {})
+
+    tname, rest = m.group(1), m.group(2).strip()
+    if rest.startswith("{"):
+        try:
+            parsed = json.loads(rest)
+            if isinstance(parsed, dict):
+                return _format_tool_call_human(tname, parsed)
+        except json.JSONDecodeError:
+            pass
+
+    lname = tname.lower()
+    if lname in ("read", "read_file", "view_file"):
+        return (f"📖 Reading {Path(rest.split()[0]).name or rest} to inspect code", C_GLACIER)
+    if lname in ("edit", "edit_file", "multiedit"):
+        return (f"✏️  Updating {Path(rest.split()[0]).name}", C_GOLD)
+    if lname in ("write", "write_file"):
+        return (f"📝 Writing {Path(rest.split()[0]).name}", C_EMERALD)
+    if lname in ("bash", "run_command"):
+        return (f"⚡ {_friendly_command_narration(rest)}", C_GOLD)
+    if lname in ("grep", "glob", "search_web", "websearch"):
+        return (f'🔍 Searching for "{_truncate(_shorten_paths_to_basenames(rest), 55)}"', C_SECONDARY)
+    if lname in ("agent", "task", "invoke_subagent"):
+        return (f"🤖 Asking {_truncate(rest, 50)} to help", C_GLACIER)
+    if lname in ("todowrite", "taskcreate", "taskupdate"):
+        return ("☑️  Updating task checklist", C_EMERALD)
+    return (f"🔧 {tname}: {_truncate(_shorten_paths_to_basenames(rest), 65)}", C_SECONDARY)
+
+
+def _format_claude_turn_json(turn_paths: list[Path]) -> Text:
+    """Narrate Claude Code structured `-turn-*.json` JSONL files in plain English."""
+    out = Text()
+    for tpath in turn_paths[-3:]:
+        raw = _read_tail_text(tpath, max_bytes=160_000)
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+
+            etype = ev.get("type")
+            if etype == "assistant":
+                msg = ev.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                blocks = msg.get("content") or []
+                if not isinstance(blocks, list):
+                    continue
+                tool_lines: list[tuple[str, str]] = []
+                text_parts: list[str] = []
+                for blk in blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "tool_use":
+                        tname = str(blk.get("name") or "tool")
+                        inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                        tool_lines.append(_format_tool_call_human(tname, inp))
+                    elif btype == "text":
+                        txt = _clean_prose(str(blk.get("text") or ""))
+                        if txt:
+                            text_parts.append(txt)
+                if tool_lines:
+                    out.append("TOOL\n", style=f"bold {C_GOLD}")
+                    for ltext, lcol in tool_lines:
+                        out.append(f"  {ltext}\n", style=lcol)
+                    out.append("\n")
+                if text_parts:
+                    joined = "\n\n".join(text_parts)
+                    if len(joined) > 900:
+                        joined = joined[:900] + "\n…"
+                    out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+                    out.append(joined + "\n\n", style=C_PRIMARY)
+            elif etype == "result":
+                if ev.get("is_error"):
+                    err_txt = _clean_prose(str(ev.get("result") or "Worker error"))
+                    out.append(f"❌ Error: {_truncate(err_txt, 140)}\n\n", style=f"bold {C_ROSE}")
+    return out
+
+
+def _format_local_feed(entry: AgentEntry) -> Text:
+    """Show an ask-local run: prompt, then reply or error."""
+    out = Text()
+    out.append(f"{entry.subtitle}\n\n", style=C_MUTED)
+    out.append("Prompt\n", style=f"bold {C_GLACIER}")
+    out.append(f"{_truncate(entry.brief, 600)}\n\n", style=C_SECONDARY)
+    reply = str(entry.extra.get("reply") or "")
+    error = str(entry.extra.get("error") or "")
+    if entry.status == "running":
+        out.append("running…\n", style=C_MUTED)
+    elif reply:
+        out.append("Reply\n", style=f"bold {C_EMERALD}")
+        out.append(f"{reply}\n", style=C_TASKS_TEXT)
+    if error and entry.status != "running":
+        out.append("Error\n", style=f"bold {C_ROSE}")
+        out.append(f"{error}\n", style=C_ROSE)
+    return out
+
+
+def _format_claude_subagent_feed(entry: AgentEntry) -> Text:
+    """Narrate a subagent JSONL tail: latest tool calls and assistant text, de-duped by message.id."""
+    out = Text()
+    path = entry.source_path
+    out.append(f"{entry.subtitle}\n", style=C_MUTED)
+    if entry.brief:
+        out.append(f"{_truncate(entry.brief, 120)}\n", style=C_SECONDARY)
+    out.append("\n")
+    if not path or not path.is_file():
+        out.append("No transcript for this subagent.\n", style=C_MUTED)
+        return out
+
+    # Streaming repeats the same message.id; keep the last copy at the first one's position.
+    order: list[str] = []
+    latest: dict[str, dict[str, Any]] = {}
+    for n, line in enumerate(_read_tail_text(path).splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") != "assistant":
+            continue
+        msg = ev.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        key = str(msg.get("id") or ev.get("requestId") or f"line{n}")
+        if key not in latest:
+            order.append(key)
+        latest[key] = msg
+
+    for key in order[-25:]:
+        tool_lines: list[tuple[str, str]] = []
+        text_parts: list[str] = []
+        for blk in latest[key]["content"]:
+            if not isinstance(blk, dict):
+                continue
+            if blk.get("type") == "tool_use":
+                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                tool_lines.append(_format_tool_call_human(str(blk.get("name") or "tool"), inp))
+            elif blk.get("type") == "text":
+                txt = _clean_prose(str(blk.get("text") or ""))
+                if txt:
+                    text_parts.append(txt)
+        if tool_lines:
+            out.append("TOOL\n", style=f"bold {C_GOLD}")
+            for ltext, lcol in tool_lines:
+                out.append(f"  {ltext}\n", style=lcol)
+            out.append("\n")
+        if text_parts:
+            joined = "\n\n".join(text_parts)
+            if len(joined) > 900:
+                joined = joined[:900] + "\n…"
+            out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+            out.append(joined + "\n\n", style=C_PRIMARY)
+
+    if not order:
+        out.append("Waiting for activity…\n", style=C_MUTED)
+    return out
+
+
+def _format_claude_feed(entry: AgentEntry) -> Text:
+    """Plain, clean English narration for Claude Code workers (.live.log + -turn-*.json)."""
+    task_id = str(entry.extra.get("task_id") or "")
+    turn_files = _claude_turn_files(task_id)
+    live_path = entry.source_path
+
+    # Prefer structured turn JSONL unless live.log is meaningfully newer (mid-turn streaming)
+    use_json = False
+    if turn_files:
+        try:
+            latest_json_mtime = turn_files[-1].stat().st_mtime
+            live_mtime = live_path.stat().st_mtime if (live_path and live_path.is_file()) else 0.0
+            if live_mtime <= latest_json_mtime + 2.0:
+                use_json = True
+        except OSError:
+            use_json = True
+
+    if use_json:
+        rendered = _format_claude_turn_json(turn_files)
+        if rendered.plain.strip():
+            return rendered
+
+    out = Text()
+    if not live_path or not live_path.is_file():
+        out.append("No live log yet for this worker.\n", style=C_MUTED)
+        return out
+
+    raw = _read_tail_text(live_path)
+    if not raw.strip():
+        out.append("Worker starting up…\n", style=C_MUTED)
+        return out
+
+    raw = _strip_code_fences(raw)
+    last_section = ""
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if last_section == "ASSISTANT":
+                out.append("\n")
+            continue
+        if _is_raw_json_line(stripped):
+            continue
+        if stripped.startswith("===") and stripped.endswith("==="):
+            continue
+        if stripped.startswith("[tool]"):
+            if last_section != "TOOL":
+                if out.plain and not out.plain.endswith("\n\n"):
+                    out.append("\n")
+                out.append("TOOL\n", style=f"bold {C_GOLD}")
+                last_section = "TOOL"
+            clean = stripped.removeprefix("[tool]").strip()
+            line_text, line_col = _format_claude_tool_line(clean)
+            out.append(f"  {line_text}\n", style=line_col)
+        elif stripped.startswith("[result]"):
+            clean = _clean_prose(stripped.removeprefix("[result]").strip())
+            if not clean:
+                continue
+            if out.plain and not out.plain.endswith("\n\n"):
+                out.append("\n")
+            if "error" in clean.lower():
+                out.append(f"❌ Error: {clean}\n\n", style=f"bold {C_ROSE}")
+            else:
+                out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+                out.append(f"💬 Finished and reported back: {clean}\n\n", style=C_PRIMARY)
+            last_section = "RESULT"
+        else:
+            cleaned = _clean_prose(line)
+            if not cleaned:
+                continue
+            if last_section != "ASSISTANT":
+                if out.plain and not out.plain.endswith("\n\n"):
+                    out.append("\n")
+                out.append("ASSISTANT\n", style=f"bold {C_EMERALD}")
+                last_section = "ASSISTANT"
+            out.append(cleaned + "\n", style=C_PRIMARY)
+
+    if not out.plain:
+        out.append("Waiting for activity…\n", style=C_MUTED)
+    return out
+
+
+def _format_review_feed(path: Path | None, entry: AgentEntry) -> Text:
+    """Clean labeled REVIEW stream."""
+    out = Text()
+    reviewer = str(entry.extra.get("reviewer") or "reviewer").upper()
+    verdict = str(entry.extra.get("verdict") or "UNKNOWN")
+    verdict_col = (
+        C_EMERALD
+        if verdict in ("APPROVE", "RUNNING")
+        else (C_GOLD if verdict == "CHANGES_REQUESTED" else C_ROSE)
+    )
+
+    out.append("REVIEW", style=f"bold {C_GLACIER}")
+    out.append(f"  {reviewer}", style=f"bold {C_SECONDARY}")
+    out.append(f"  {verdict}\n\n", style=f"bold {verdict_col}")
+
+    if not path or not path.is_file():
+        out.append("Review file not found.\n", style=C_MUTED)
+        return out
+
+    raw = _read_tail_text(path)
+    non_empty = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if entry.status == "running" and (not non_empty or all(ln.startswith("[start]") for ln in non_empty)):
+        out.append("Waiting for reviewer output...\n", style=C_MUTED)
+        return out
+    if not raw.strip():
+        out.append("Review file is empty.\n", style=C_MUTED)
+        return out
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        upper = stripped.upper()
+        if any(tok in upper for tok in ("APPROVE", "CHANGES_REQUESTED", "BLOCKED")) and len(stripped) < 40:
+            if "BLOCKED" in upper:
+                out.append(line + "\n", style=f"bold {C_ROSE}")
+            elif "CHANGES_REQUESTED" in upper:
+                out.append(line + "\n", style=f"bold {C_GOLD}")
+            else:
+                out.append(line + "\n", style=f"bold {C_EMERALD}")
+        elif stripped.startswith("#"):
+            out.append(line + "\n", style=f"bold {C_GLACIER}")
+        elif stripped.startswith(("BLOCKER", "- **BLOCKER", "**BLOCKER")):
+            out.append(line + "\n", style=f"bold {C_ROSE}")
+        elif stripped.startswith(("MAJOR", "- **MAJOR", "**MAJOR")):
+            out.append(line + "\n", style=f"bold {C_GOLD}")
+        elif stripped.startswith(("NIT", "- **NIT", "**NIT")):
+            out.append(line + "\n", style=C_MUTED)
+        else:
+            out.append(line + "\n", style=C_PRIMARY)
+    return out
+
+
+def _git_changed_basenames(worktree: str, base_branch: str) -> list[str]:
+    """Return deduplicated basenames of changed files in a git worktree."""
+    if not worktree:
+        return []
+    wt_path = Path(worktree)
+    if not wt_path.is_dir():
+        return []
+
+    seen: list[str] = []
+
+    def _add(pstr: str) -> None:
+        name = Path(pstr.strip()).name
+        if name and name not in seen:
+            seen.append(name)
+
+    try:
+        st = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if st.returncode == 0:
+            for ln in st.stdout.splitlines():
+                if len(ln) > 3:
+                    path_part = ln[3:].split(" -> ")[-1].strip().strip('"')
+                    _add(path_part)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    try:
+        ref = f"{base_branch}...HEAD" if base_branch else "HEAD~1..HEAD"
+        df = subprocess.run(
+            ["git", "diff", "--name-only", ref],
+            cwd=str(wt_path),
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if df.returncode == 0:
+            for ln in df.stdout.splitlines():
+                if ln.strip():
+                    _add(ln)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return seen
+
+
+def _agy_changed_basenames(path: Path | None) -> list[str]:
+    """Extract deduplicated basenames edited/written by an AGY subagent."""
+    if not path or not path.is_file():
+        return []
+    seen: list[str] = []
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "edit_file" not in raw and "write_file" not in raw:
+                continue
+            try:
+                step = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+                continue
+            for tc in step.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                if tc.get("name") in ("edit_file", "write_file"):
+                    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                    fname = _basename_from_arg(args.get("Path") or "")
+                    if fname and fname not in seen:
+                        seen.append(fname)
+    except OSError:
+        pass
+    return seen
+
+
+def _clean_step_phrase(raw: str) -> str:
+    """Turn a numbered brief line into a short plain-English checklist phrase."""
+    s = _clean_prose(raw)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s)
+    s = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s+", "", s)
+    s = s.split("\n", 1)[0].strip()
+    # Keep first sentence or clause if overly long
+    if len(s) > 64:
+        cut = re.split(r"(?:\.\s+|:\s+—|\s+—\s+)", s, maxsplit=1)[0]
+        s = cut if len(cut) >= 12 else s
+    return _truncate(s.rstrip(":"), 58)
+
+
+def _extract_numbered_brief_steps(brief: str) -> list[str]:
+    if not brief:
+        return []
+    steps: list[str] = []
+    for ln in brief.splitlines():
+        m = re.match(r"^\s*\d+[.)]\s+(.+)$", ln)
+        if m:
+            phrase = _clean_step_phrase(m.group(1))
+            if phrase:
+                steps.append(phrase)
+    if not steps:
+        for ln in brief.splitlines():
+            m = re.match(r"^\s*[-*•]\s+(.+)$", ln)
+            if m:
+                phrase = _clean_step_phrase(m.group(1))
+                if phrase:
+                    steps.append(phrase)
+    if not steps:
+        first = _clean_step_phrase(brief)
+        if first:
+            steps.append(first)
+    return steps[:10]
+
+
+def _normalize_step_status(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s in ("done", "completed", "complete", "finished"):
+        return "done"
+    if s in ("in_progress", "active", "running", "working"):
+        return "in_progress"
+    return "pending"
+
+
+def _claude_checklist_from_turns(task_id: str) -> list[tuple[str, str]]:
+    """Parse TodoWrite / TaskCreate / TaskUpdate tool calls from Claude turn JSONL files."""
+    turn_files = _claude_turn_files(task_id)
+    if not turn_files:
+        return []
+
+    latest_todos: list[tuple[str, str]] = []
+    tasks_by_id: dict[str, tuple[str, str]] = {}
+    task_order: list[str] = []
+
+    for tpath in turn_files:
+        try:
+            text = tpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "TodoWrite" not in text and "TaskCreate" not in text and "TaskUpdate" not in text:
+            continue
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict) or ev.get("type") != "assistant":
+                continue
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            for blk in msg.get("content") or []:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                tname = blk.get("name")
+                inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                if tname == "TodoWrite":
+                    todos = inp.get("todos")
+                    if isinstance(todos, list) and todos:
+                        parsed: list[tuple[str, str]] = []
+                        for item in todos:
+                            if not isinstance(item, dict):
+                                continue
+                            label = _clean_step_phrase(str(item.get("content") or item.get("subject") or ""))
+                            if label:
+                                parsed.append((_normalize_step_status(str(item.get("status") or "")), label))
+                        if parsed:
+                            latest_todos = parsed
+                elif tname == "TaskCreate":
+                    subj = _clean_step_phrase(str(inp.get("subject") or inp.get("description") or ""))
+                    if subj:
+                        tid = str(len(task_order) + 1)
+                        task_order.append(tid)
+                        tasks_by_id[tid] = ("pending", subj)
+                elif tname == "TaskUpdate":
+                    tid = str(inp.get("taskId") or "")
+                    if tid in tasks_by_id:
+                        old_st, old_lbl = tasks_by_id[tid]
+                        new_st = _normalize_step_status(str(inp.get("status") or old_st))
+                        new_lbl = _clean_step_phrase(str(inp.get("subject") or "")) or old_lbl
+                        tasks_by_id[tid] = (new_st, new_lbl)
+
+    if latest_todos:
+        return latest_todos
+    if task_order:
+        return [tasks_by_id[tid] for tid in task_order if tid in tasks_by_id]
+    return []
+
+
+def _agy_checklist_from_transcript(path: Path | None) -> list[tuple[str, str]]:
+    """Parse update_steps calls from an AGY subagent transcript.jsonl."""
+    if not path or not path.is_file():
+        return []
+    latest: list[tuple[str, str]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if "update_steps" not in text:
+        return []
+    for raw in text.splitlines():
+        if "update_steps" not in raw:
+            continue
+        try:
+            step = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(step, dict) or step.get("type") != "PLANNER_RESPONSE":
+            continue
+        for tc in step.get("tool_calls") or []:
+            if not isinstance(tc, dict) or tc.get("name") != "update_steps":
+                continue
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            raw_steps = args.get("steps")
+            if isinstance(raw_steps, str):
+                try:
+                    raw_steps = json.loads(raw_steps)
+                except json.JSONDecodeError:
+                    raw_steps = None
+            if isinstance(raw_steps, list) and raw_steps:
+                parsed: list[tuple[str, str]] = []
+                for item in raw_steps:
+                    if not isinstance(item, dict):
+                        continue
+                    title = _clean_step_phrase(str(item.get("title") or ""))
+                    if title:
+                        parsed.append((_normalize_step_status(str(item.get("status") or "")), title))
+                if parsed:
+                    latest = parsed
+    return latest
+
+
+def _build_checklist(entry: AgentEntry) -> list[tuple[str, str]]:
+    """Build a plain-English checklist [(status, label), ...] for the Tasks pane."""
+    if entry.squad == "review":
+        if entry.status == "running":
+            return [
+                ("in_progress", "Reviewing diff"),
+                ("pending", "Write verdict"),
+            ]
+        verdict = str(entry.extra.get("verdict") or "UNKNOWN")
+        verdict_done = "done" if verdict != "UNKNOWN" else "in_progress"
+        return [
+            ("done", "Read diff"),
+            ("done", "Check spec & standards"),
+            (verdict_done, f"Write verdict: {verdict}"),
+        ]
+
+    if entry.squad in ("csub", "local"):
+        # No structured plan for in-process subagents: show the delegated task as one step.
+        label = entry.brief or entry.title
+        if not label:
+            return []
+        if entry.status == "done":
+            return [("done", label)]
+        return [("in_progress" if entry.status == "running" else "pending", label)]
+
+    if entry.squad == "claude":
+        task_id = str(entry.extra.get("task_id") or "")
+        from_turns = _claude_checklist_from_turns(task_id)
+        if from_turns:
+            if entry.status in ("in_review", "merged", "cleaned", "done"):
+                return [("done", lbl) for _, lbl in from_turns]
+            return from_turns
+
+        steps = _extract_numbered_brief_steps(entry.brief)
+        if not steps:
+            fallback = entry.title.replace("-", " ").replace("_", " ").strip()
+            steps = [fallback[0].upper() + fallback[1:]] if fallback else []
+        if not steps:
+            return []
+        if entry.status in ("in_review", "merged", "cleaned", "pr_open", "done"):
+            return [("done", s) for s in steps]
+        if entry.status == "running":
+            turns = int(entry.extra.get("turns") or 1)
+            active_idx = min(max(turns - 1, 0), len(steps) - 1)
+            return [
+                ("done" if i < active_idx else ("in_progress" if i == active_idx else "pending"), s)
+                for i, s in enumerate(steps)
+            ]
+        return [("pending", s) for s in steps]
+
+    # AGY subagent
+    from_tx = _agy_checklist_from_transcript(entry.source_path)
+    if from_tx:
+        if entry.status == "done":
+            return [("done", lbl) for _, lbl in from_tx]
+        return from_tx
+
+    steps = _extract_numbered_brief_steps(entry.brief)
+    if not steps:
+        fallback = entry.title.replace("-", " ").replace("_", " ").strip()
+        steps = [fallback[0].upper() + fallback[1:]] if fallback else []
+    if not steps:
+        return []
+    if entry.status == "done":
+        return [("done", s) for s in steps]
+    if entry.status == "running":
+        step_count = int(entry.extra.get("steps") or 1)
+        active_idx = min(max(step_count // 4, 0), len(steps) - 1)
+        return [
+            ("done" if i < active_idx else ("in_progress" if i == active_idx else "pending"), s)
+            for i, s in enumerate(steps)
+        ]
+    return [("pending", s) for s in steps]
+
+
+def _render_tasks_pane(entry: AgentEntry | None) -> Text:
+    out = Text()
+    if entry is None:
+        return out
+
+    badge_text, badge_color = _compact_status(entry.status)
+    out.append(entry.title + "\n", style=f"bold {C_TASKS_TEXT}")
+    out.append(badge_text, style=f"bold {badge_color}")
+    if entry.repo:
+        out.append(f"  ·  {entry.repo}", style=C_MUTED)
+    out.append("\n\n")
+
+    checklist = _build_checklist(entry)
+    if checklist:
+        for st, label in checklist:
+            if st == "done":
+                out.append("[✓] ", style=f"bold {C_EMERALD}")
+                out.append(label + "\n", style=C_SECONDARY)
+            elif st == "in_progress":
+                out.append("[●] ", style=f"bold {C_GOLD}")
+                out.append(label + "\n", style=f"bold {C_PRIMARY}")
+            else:
+                out.append("[ ] ", style=C_MUTED)
+                out.append(label + "\n", style=C_MUTED)
+    else:
+        out.append("No checklist steps recorded.\n", style=C_MUTED)
+
+    changed: list[str] = []
+    if entry.worktree and Path(entry.worktree).is_dir():
+        changed = _git_changed_basenames(entry.worktree, entry.base_branch)
+    elif entry.squad == "agy":
+        changed = _agy_changed_basenames(entry.source_path)
+
+    if changed:
+        out.append("\nChanged: ", style=f"bold {C_GLACIER}")
+        shown = changed[:8]
+        suffix = f" +{len(changed) - 8}" if len(changed) > 8 else ""
+        out.append(", ".join(shown) + suffix + "\n", style=C_TASKS_TEXT)
+
+    return out
+
+
+class OrchHudApp(App[None]):
+    """Transparent RPG party-card HUD for Orchestrator agents."""
+
+    TITLE = "orch-hud"
+
+    CSS = """
+    Screen {
+        background: ansi_default;
+        color: #f8fafc;
+        layout: vertical;
+    }
+
+    Horizontal, Vertical, VerticalScroll, Static, Input {
+        background: transparent;
+    }
+
+    #body {
+        height: 1fr;
+        background: transparent;
+    }
+
+    #sidebar {
+        width: 34;
+        min-width: 32;
+        height: 100%;
+        background: transparent;
+        padding: 0 0 0 1;
+    }
+
+    #filter-input {
+        height: 3;
+        display: none;
+        background: transparent;
+        color: #f8fafc;
+        border: round #7dd3fc;
+        margin: 0 1 1 0;
+    }
+
+    #filter-input:focus {
+        background: transparent;
+        border: round #34d399;
+    }
+
+    #filter-input.visible {
+        display: block;
+    }
+
+    #sidebar-scroll {
+        height: 1fr;
+        background: transparent;
+        scrollbar-size: 1 1;
+        scrollbar-background: transparent;
+        scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
+        scrollbar-color: #334155;
+        scrollbar-color-hover: #475569;
+        scrollbar-color-active: #7dd3fc;
+    }
+
+    .agent-card {
+        width: 100%;
+        height: 5;
+        background: transparent;
+        color: #f8fafc;
+        border: round #334155;
+        border-title-align: left;
+        border-title-color: #94a3b8;
+        border-title-style: bold;
+        padding: 0 1;
+        margin: 0;
+    }
+
+    .agent-card.running {
+        border-title-color: #34d399;
+    }
+
+    .agent-card.focused {
+        border: round #fbbf24;
+        border-title-color: #fbbf24;
+    }
+
+    .agent-card.opened {
+        border: round #34d399;
+        border-title-color: #34d399;
+    }
+
+    #sidebar-empty {
+        display: none;
+        background: transparent;
+        color: #94a3b8;
+        padding: 1 2;
+    }
+
+    #sidebar-empty.visible {
+        display: block;
+    }
+
+    #feed-pane {
+        width: 1fr;
+        height: 100%;
+        background: transparent;
+        border: none;
+        padding: 0 1;
+    }
+
+    #feed-pane.active {
+        border: round #334155;
+        border-title-align: left;
+        border-title-color: #7dd3fc;
+        border-title-style: bold;
+        padding: 0 1;
+    }
+
+    #feed-scroll {
+        height: 1fr;
+        background: transparent;
+        scrollbar-size: 1 1;
+        scrollbar-background: transparent;
+        scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
+        scrollbar-color: #334155;
+        scrollbar-color-hover: #475569;
+        scrollbar-color-active: #7dd3fc;
+    }
+
+    #feed-content {
+        background: transparent;
+        color: #f8fafc;
+        width: 100%;
+    }
+
+    #tasks-pane {
+        width: 36;
+        min-width: 28;
+        height: 100%;
+        background: transparent;
+        border: round #2d4a3e;
+        border-title-align: left;
+        border-title-color: #34d399;
+        border-title-style: bold;
+        padding: 0 1;
+        margin-right: 1;
+    }
+
+    #tasks-pane.hidden {
+        display: none;
+    }
+
+    #tasks-scroll {
+        height: 1fr;
+        background: transparent;
+        scrollbar-size: 1 1;
+        scrollbar-background: transparent;
+        scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
+        scrollbar-color: #2d4a3e;
+        scrollbar-color-hover: #34d399;
+        scrollbar-color-active: #34d399;
+    }
+
+    #tasks-content {
+        background: transparent;
+        color: #f1f5f9;
+        width: 100%;
+    }
+
+    #footerbar {
+        height: 1;
+        padding: 0 2;
+        background: transparent;
+        color: #94a3b8;
+    }
+    """
+
+    BINDINGS = [
+        Binding("j", "focus_next_card", "Next", show=False),
+        Binding("down", "focus_next_card", "Next", show=False),
+        Binding("k", "focus_prev_card", "Prev", show=False),
+        Binding("up", "focus_prev_card", "Prev", show=False),
+        Binding("enter", "open_focused", "Open", show=False),
+        Binding("escape", "escape_action", "Clear / Close", show=False),
+        Binding("J", "feed_down", "Feed Down", show=False),
+        Binding("pagedown", "feed_down", "Feed Down", show=False),
+        Binding("K", "feed_up", "Feed Up", show=False),
+        Binding("pageup", "feed_up", "Feed Up", show=False),
+        Binding("g", "feed_top", "Top", show=False),
+        Binding("G", "feed_bottom", "Bottom", show=False),
+        Binding("f", "toggle_follow", "Follow", show=False),
+        Binding("a", "toggle_history", "History", show=False),
+        Binding("e", "toggle_tasks", "Tasks", show=False),
+        Binding("slash", "open_filter", "Filter", show=False),
+        Binding("r", "force_refresh", "Refresh", show=False),
+        Binding("q", "quit", "Quit", show=False),
+    ]
+
+    follow_tail: reactive[bool] = reactive(True)
+    show_all: reactive[bool] = reactive(False)
+    show_tasks: reactive[bool] = reactive(True)
+    filter_query: reactive[str] = reactive("")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._apply_transparent_theme()
+        self._all_entries: list[AgentEntry] = []
+        self._filtered_entries: list[AgentEntry] = []
+        self._focused_uid: str | None = None
+        self._opened_uid: str | None = None  # Clear center pane by default!
+        self._mounted_uids: list[str] = []
+        self._card_widgets: dict[str, AgentCard] = {}
+        self._last_feed_sig: tuple[str, float, int] | None = None
+        self._last_tasks_sig: tuple[str, float, int] | None = None
+
+    def _apply_transparent_theme(self) -> None:
+        """Select an ANSI-default theme so Textual emits default-bg cells instead of opaque RGB."""
+        themes = getattr(self, "available_themes", {})
+        for candidate in ("textual-ansi", "ansi-dark"):
+            if candidate in themes:
+                try:
+                    self.theme = candidate
+                    return
+                except Exception:
+                    pass
+        if hasattr(self, "ansi_color"):
+            self.ansi_color = True
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="body"):
+            with Vertical(id="sidebar"):
+                inp = Input(placeholder="filter… (Enter/Esc)", id="filter-input")
+                inp.can_focus = False
+                yield inp
+                with VerticalScroll(id="sidebar-scroll"):
+                    yield Static("No agents", id="sidebar-empty")
+            with Vertical(id="feed-pane"):
+                with VerticalScroll(id="feed-scroll"):
+                    yield Static("", id="feed-content")
+            with Vertical(id="tasks-pane") as tasks_pane:
+                tasks_pane.border_title = "Tasks"
+                with VerticalScroll(id="tasks-scroll"):
+                    yield Static("", id="tasks-content")
+        yield Static(id="footerbar")
+
+    def on_mount(self) -> None:
+        self._render_footer()
+        self.refresh_data(force=True)
+        self.set_interval(REFRESH_INTERVAL_S, self.refresh_data)
+
+    def _entry_by_uid(self, uid: str | None) -> AgentEntry | None:
+        if not uid:
+            return None
+        for entry in self._filtered_entries:
+            if entry.uid == uid:
+                return entry
+        return None
+
+    def _focused_entry(self) -> AgentEntry | None:
+        if not self._filtered_entries:
+            return None
+        found = self._entry_by_uid(self._focused_uid)
+        if found is not None:
+            return found
+        self._focused_uid = self._filtered_entries[0].uid
+        return self._filtered_entries[0]
+
+    def _opened_entry(self) -> AgentEntry | None:
+        return self._entry_by_uid(self._opened_uid)
+
+    def _apply_filter(self) -> None:
+        base = (
+            self._all_entries
+            if self.show_all
+            else [e for e in self._all_entries if e.status in ("running", "paused_ctx")]
+        )
+        q = self.filter_query.strip().lower()
+        if not q:
+            self._filtered_entries = list(base)
+        else:
+            self._filtered_entries = [
+                e
+                for e in base
+                if q in e.title.lower()
+                or q in e.subtitle.lower()
+                or q in e.status.lower()
+                or q in e.squad.lower()
+                or q in e.repo.lower()
+                or q in _agent_card_type(e).lower()
+            ]
+        uids = {e.uid for e in self._filtered_entries}
+        if self._filtered_entries:
+            if self._focused_uid not in uids:
+                self._focused_uid = self._filtered_entries[0].uid
+        else:
+            self._focused_uid = None
+        if self._opened_uid is not None and self._opened_uid not in uids:
+            self._opened_uid = None
+
+    def refresh_data(self, force: bool = False) -> None:
+        cfg = _load_json_safe(REPOS_FILE)
+        ctx_window = int(cfg.get("context_window_tokens") or DEFAULT_CTX_WINDOW)
+        budget = int(cfg.get("context_budget_tokens") or DEFAULT_CONTEXT_BUDGET_TOKENS)
+        warn = int(cfg.get("context_warn_tokens") or DEFAULT_CONTEXT_WARN_TOKENS)
+
+        agy = discover_agy_subagents(ctx_window=ctx_window, budget=budget, warn=warn)
+        claude = discover_claude_workers(ctx_window=ctx_window, budget=budget, warn=warn)
+        reviews = discover_reviewers()
+        csubs = discover_claude_subagents(ctx_window=ctx_window, budget=budget, warn=warn)
+        locals_ = discover_local_agents(ctx_window=ctx_window, budget=budget, warn=warn)
+
+        # Running and context-paused agents float to top naturally while keeping clean grouping
+        all_entries = agy + claude + reviews + csubs + locals_
+        all_entries.sort(
+            key=lambda e: (0 if e.status == "running" else (1 if e.status == "paused_ctx" else 2), -e.mtime)
+        )
+        self._all_entries = all_entries
+        self._apply_filter()
+
+        self._sync_sidebar_cards()
+        self._render_feed(force=force)
+        self._render_tasks_pane(force=force)
+        self._render_footer()
+
+    def _render_footer(self) -> None:
+        t = Text()
+        pairs = [
+            ("j/k", "move"),
+            ("Enter", "open"),
+            ("Esc", "clear"),
+            ("J/K", "scroll"),
+            ("a", ":all" if self.show_all else ":live"),
+            ("f", f"follow:{'on' if self.follow_tail else 'off'}"),
+            ("e", "tasks"),
+            ("/", "filter"),
+            ("r", "refresh"),
+            ("q", "quit"),
+        ]
+        for idx, (key, desc) in enumerate(pairs):
+            if idx:
+                t.append("  ·  ", style=C_BAR_EMPTY)
+            t.append(key, style=f"bold {C_GLACIER}")
+            if key == "a":
+                t.append(desc, style=f"bold {C_GOLD}" if self.show_all else C_EMERALD)
+            else:
+                desc_style = C_EMERALD if (key == "f" and self.follow_tail) else C_MUTED
+                t.append(f" {desc}", style=desc_style)
+        if self.filter_query.strip():
+            t.append(f"   /{self.filter_query.strip()}", style=f"bold {C_GOLD}")
+        self.query_one("#footerbar", Static).update(t)
+
+    def _sync_sidebar_cards(self) -> None:
+        scroll = self.query_one("#sidebar-scroll", VerticalScroll)
+        empty_widget = self.query_one("#sidebar-empty", Static)
+        desired_uids = [e.uid for e in self._filtered_entries]
+
+        # Keep sidebar pure transparent glass when no agents are running; only show empty hint if filtering
+        empty_widget.set_class(len(desired_uids) == 0 and bool(self.filter_query.strip()), "visible")
+
+        if desired_uids == self._mounted_uids:
+            for entry in self._filtered_entries:
+                card = self._card_widgets.get(entry.uid)
+                if card is not None:
+                    card.update_entry(
+                        entry,
+                        is_focused=(entry.uid == self._focused_uid),
+                        is_opened=(entry.uid == self._opened_uid),
+                    )
+            return
+
+        # Rebuild mounted cards cleanly when the list changes
+        for old_card in list(self._card_widgets.values()):
+            old_card.remove()
+        self._card_widgets.clear()
+        self._mounted_uids = desired_uids
+
+        for entry in self._filtered_entries:
+            card = AgentCard(
+                entry,
+                is_focused=(entry.uid == self._focused_uid),
+                is_opened=(entry.uid == self._opened_uid),
+            )
+            self._card_widgets[entry.uid] = card
+            scroll.mount(card)
+
+    def _source_signature(self, entry: AgentEntry | None) -> tuple[str, float, int]:
+        if entry is None:
+            return ("none", 0.0, 0)
+        if entry.source_path and entry.source_path.is_file():
+            try:
+                st = entry.source_path.stat()
+                return (entry.uid, st.st_mtime, st.st_size)
+            except OSError:
+                pass
+        return (entry.uid, entry.mtime, 0)
+
+    def _render_feed(self, force: bool = False) -> None:
+        entry = self._opened_entry()
+        feed_pane = self.query_one("#feed-pane", Vertical)
+        feed_content = self.query_one("#feed-content", Static)
+
+        if entry is None:
+            feed_pane.remove_class("active")
+            feed_pane.border_title = ""
+            if force or self._last_feed_sig != ("clear", 0.0, 0):
+                feed_content.update(Text(""))
+                self._last_feed_sig = ("clear", 0.0, 0)
+            return
+
+        feed_pane.add_class("active")
+        feed_pane.border_title = f"{_agent_card_type(entry)} · {entry.title}"
+
+        sig = self._source_signature(entry)
+        if not force and sig == self._last_feed_sig:
+            return
+        self._last_feed_sig = sig
+
+        if entry.squad == "agy" and entry.source_path:
+            rendered = _format_agy_feed(entry.source_path)
+        elif entry.squad == "claude":
+            rendered = _format_claude_feed(entry)
+        elif entry.squad == "csub":
+            rendered = _format_claude_subagent_feed(entry)
+        elif entry.squad == "local":
+            rendered = _format_local_feed(entry)
+        else:
+            rendered = _format_review_feed(entry.source_path, entry)
+
+        feed_content.update(rendered)
+        if self.follow_tail:
+            self.query_one("#feed-scroll", VerticalScroll).scroll_end(animate=False)
+
+    def _render_tasks_pane(self, force: bool = False) -> None:
+        if not self.show_tasks:
+            return
+        entry = self._opened_entry() or self._focused_entry()
+        sig = self._source_signature(entry)
+        if not force and sig == self._last_tasks_sig:
+            return
+        self._last_tasks_sig = sig
+        self.query_one("#tasks-content", Static).update(_render_tasks_pane(entry))
+
+    def _move_focus(self, delta: int) -> None:
+        if not self._filtered_entries:
+            return
+        idx = 0
+        for i, e in enumerate(self._filtered_entries):
+            if e.uid == self._focused_uid:
+                idx = i
+                break
+        new_idx = (idx + delta) % len(self._filtered_entries)
+        self._focused_uid = self._filtered_entries[new_idx].uid
+        self._sync_sidebar_cards()
+        card = self._card_widgets.get(self._focused_uid)
+        if card is not None:
+            self.query_one("#sidebar-scroll", VerticalScroll).scroll_to_widget(card, animate=False)
+        self._render_tasks_pane(force=True)
+
+    def on_agent_card_selected(self, message: AgentCard.Selected) -> None:
+        self._focused_uid = message.uid
+        self._opened_uid = message.uid
+        self._sync_sidebar_cards()
+        self._render_feed(force=True)
+        self._render_tasks_pane(force=True)
+
+    def action_focus_next_card(self) -> None:
+        if self._filter_is_focused():
+            return
+        self._move_focus(1)
+
+    def action_focus_prev_card(self) -> None:
+        if self._filter_is_focused():
+            return
+        self._move_focus(-1)
+
+    def action_open_focused(self) -> None:
+        if self._filter_is_focused():
+            return
+        entry = self._focused_entry()
+        if entry is None:
+            return
+        self._opened_uid = entry.uid
+        self._sync_sidebar_cards()
+        self._render_feed(force=True)
+        self._render_tasks_pane(force=True)
+
+    def action_escape_action(self) -> None:
+        if self._filter_is_focused():
+            inp = self.query_one("#filter-input", Input)
+            if not inp.value.strip():
+                inp.remove_class("visible")
+            inp.can_focus = False
+            self.set_focus(None)
+            return
+        if self._opened_uid is not None:
+            self._opened_uid = None
+            self._sync_sidebar_cards()
+            self._render_feed(force=True)
+            self._render_tasks_pane(force=True)
+
+    def action_feed_down(self) -> None:
+        if self._filter_is_focused() or self._opened_uid is None:
+            return
+        self.query_one("#feed-scroll", VerticalScroll).scroll_relative(y=12, animate=False)
+
+    def action_feed_up(self) -> None:
+        if self._filter_is_focused() or self._opened_uid is None:
+            return
+        self.follow_tail = False
+        self.query_one("#feed-scroll", VerticalScroll).scroll_relative(y=-12, animate=False)
+        self._render_footer()
+
+    def action_feed_top(self) -> None:
+        if self._filter_is_focused() or self._opened_uid is None:
+            return
+        self.follow_tail = False
+        self.query_one("#feed-scroll", VerticalScroll).scroll_home(animate=False)
+        self._render_footer()
+
+    def action_feed_bottom(self) -> None:
+        if self._filter_is_focused() or self._opened_uid is None:
+            return
+        self.query_one("#feed-scroll", VerticalScroll).scroll_end(animate=False)
+
+    def action_toggle_follow(self) -> None:
+        if self._filter_is_focused():
+            return
+        self.follow_tail = not self.follow_tail
+        if self.follow_tail and self._opened_uid is not None:
+            self.query_one("#feed-scroll", VerticalScroll).scroll_end(animate=False)
+        self._render_footer()
+
+    def action_toggle_history(self) -> None:
+        if self._filter_is_focused():
+            return
+        self.show_all = not self.show_all
+        self._apply_filter()
+        self._sync_sidebar_cards()
+        self._render_feed(force=True)
+        self._render_tasks_pane(force=True)
+        self._render_footer()
+
+    def action_toggle_tasks(self) -> None:
+        if self._filter_is_focused():
+            return
+        self.show_tasks = not self.show_tasks
+        tasks = self.query_one("#tasks-pane", Vertical)
+        tasks.set_class(not self.show_tasks, "hidden")
+        if self.show_tasks:
+            self._render_tasks_pane(force=True)
+
+    def action_open_filter(self) -> None:
+        if self._filter_is_focused():
+            return
+        inp = self.query_one("#filter-input", Input)
+        inp.can_focus = True
+        inp.add_class("visible")
+        self.call_after_refresh(inp.focus)
+
+    def action_force_refresh(self) -> None:
+        if self._filter_is_focused():
+            return
+        self.refresh_data(force=True)
+
+    def _filter_is_focused(self) -> bool:
+        return isinstance(self.focused, Input)
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "filter-input":
+            self.filter_query = event.value
+            self._apply_filter()
+            self._sync_sidebar_cards()
+            self._render_feed(force=True)
+            self._render_tasks_pane(force=True)
+            self._render_footer()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "filter-input":
+            if not event.value.strip():
+                event.input.remove_class("visible")
+            event.input.can_focus = False
+            self.set_focus(None)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="orch-hud",
+        description="Transparent RPG party-card TUI dashboard for AGY subagents, Claude Code workers, and reviewers.",
+    )
+    parser.parse_args()
+    OrchHudApp().run()
+
+
+if __name__ == "__main__":
+    main()

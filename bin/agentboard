@@ -1,0 +1,1107 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["rich"]
+# ///
+"""agentboard: live terminal dashboard of token usage per AI coding agent."""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+
+PRICES_URL = ("https://raw.githubusercontent.com/BerriAI/litellm/main/"
+              "model_prices_and_context_window.json")
+PRICE_FIELDS = ("input_cost_per_token", "output_cost_per_token",
+                "cache_read_input_token_cost", "cache_creation_input_token_cost",
+                "cache_creation_input_token_cost_above_1hr")
+RATE_WINDOW = 600.0  # seconds for tok/min
+EMERALD, VIOLET, AMBER, ROSE, SLATE = "#34d399", "#c4b5fd", "#fbbf24", "#fb7185", "#94a3b8"
+
+
+# --------------------------------------------------------------------------- pricing
+class Prices:
+    def __init__(self, table: dict | None = None):
+        self.table = table or {}
+
+    def lookup(self, model: str | None) -> dict | None:
+        if not model:
+            return None
+        for k in (model, f"anthropic/{model}", f"openai/{model}"):
+            p = self.table.get(k)
+            if p and "input_cost_per_token" in p and "output_cost_per_token" in p:
+                return p
+        return None
+
+    @staticmethod
+    def cache_path() -> Path:
+        base = os.environ.get("AGENTBOARD_CACHE") or os.path.expanduser("~/.cache/agentboard")
+        return Path(base) / "prices.json"
+
+    def load_cache(self) -> float | None:
+        """Load cached table; return its age in seconds (None if absent)."""
+        p = self.cache_path()
+        try:
+            age = time.time() - p.stat().st_mtime
+            self.table = json.loads(p.read_text())
+            return age
+        except (OSError, ValueError):
+            return None
+
+    def refresh_if_stale(self, max_age: float = 86400.0, timeout: float = 5.0) -> None:
+        age = self.load_cache()
+        if age is not None and age < max_age:
+            return
+        try:
+            with urllib.request.urlopen(PRICES_URL, timeout=timeout) as r:
+                raw = json.loads(r.read())
+            slim = {k: {f: v[f] for f in PRICE_FIELDS if f in v}
+                    for k, v in raw.items()
+                    if isinstance(v, dict) and "input_cost_per_token" in v}
+            p = self.cache_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(slim))
+            os.replace(tmp, p)
+            self.table = slim
+        except Exception:
+            pass  # keep stale cache (already loaded) or empty table -> cost "—"
+
+
+def cost_claude(prices: Prices, model, tin, cw5, cw1h, cr, out) -> float | None:
+    p = prices.lookup(model)
+    if p is None:
+        return None
+    c5 = p.get("cache_creation_input_token_cost", 0.0)
+    c1 = p.get("cache_creation_input_token_cost_above_1hr", c5)
+    return (tin * p["input_cost_per_token"] + cw5 * c5 + cw1h * c1
+            + cr * p.get("cache_read_input_token_cost", 0.0)
+            + out * p["output_cost_per_token"])
+
+
+def cost_codex(prices: Prices, model, input_tokens, cached, output) -> float | None:
+    p = prices.lookup(model)
+    if p is None:
+        return None
+    return ((input_tokens - cached) * p["input_cost_per_token"]
+            + cached * p.get("cache_read_input_token_cost", p["input_cost_per_token"])
+            + output * p["output_cost_per_token"])
+
+
+# --------------------------------------------------------------------------- tailing
+def parse_ts(s) -> float | None:
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+class Tail:
+    """Incremental line reader: remembers offset, buffers a trailing partial line."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.reset()
+
+    def reset(self):
+        self.offset = 0
+        self.buf = b""
+        self.inode = None
+        self.on_reset()
+
+    def on_reset(self):  # subclasses clear accumulators
+        pass
+
+    def read_lines(self) -> list[bytes]:
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return []
+        if (self.inode is not None and st.st_ino != self.inode) or st.st_size < self.offset:
+            self.reset()
+        self.inode = st.st_ino
+        if st.st_size == self.offset:
+            return []
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read(st.st_size - self.offset)
+        except OSError:
+            return []
+        self.offset += len(data)
+        parts = (self.buf + data).split(b"\n")
+        self.buf = parts.pop()  # incomplete trailing line (or b"")
+        return [x for x in parts if x.strip()]
+
+    def update(self):
+        for line in self.read_lines():
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                self.feed(obj)
+
+    def feed(self, obj: dict):
+        raise NotImplementedError
+
+
+class ClaudeFile(Tail):
+    def __init__(self, path, session_id, parent=None):
+        self.session_id, self.parent = session_id, parent
+        self.meta: dict = {}
+        super().__init__(path)
+
+    def on_reset(self):
+        self.entries: dict = {}   # (msg id, req id) -> (ts, model, in, cw5, cw1h, cr, out)
+        self.cwd = None
+        self.last_ts = 0.0
+        self.last_ctx = 0
+        self.last_model = None
+        self.seq = 0
+
+    def feed(self, o):
+        if o.get("type") != "assistant":
+            return
+        m = o.get("message")
+        if not isinstance(m, dict):
+            return
+        u, model = m.get("usage"), m.get("model")
+        if not isinstance(u, dict) or not model or model == "<synthetic>":
+            return
+        ts = parse_ts(o.get("timestamp"))
+        if ts is None:
+            return
+        tin = u.get("input_tokens") or 0
+        cw = u.get("cache_creation_input_tokens") or 0
+        cr = u.get("cache_read_input_tokens") or 0
+        out = u.get("output_tokens") or 0
+        cc = u.get("cache_creation")
+        cw1h = min((cc.get("ephemeral_1h_input_tokens") or 0), cw) if isinstance(cc, dict) else 0
+        key = (m.get("id"), o.get("requestId"))
+        if key[0] is None and key[1] is None:
+            self.seq += 1
+            key = ("seq", self.seq)
+        self.entries[key] = (ts, model, tin, cw - cw1h, cw1h, cr, out)
+        if o.get("cwd"):
+            self.cwd = o["cwd"]
+        if ts >= self.last_ts:
+            self.last_ts, self.last_model, self.last_ctx = ts, model, tin + cw + cr
+
+
+class LocalFile(Tail):
+    """ask-local run file: one start record and one end record."""
+
+    def on_reset(self):
+        self.start: dict = {}
+        self.end: dict = {}
+
+    def feed(self, o):
+        if o.get("event") == "start":
+            self.start = o
+        elif o.get("event") == "end":
+            self.end = o
+
+
+class AgyFile(Tail):
+    """Antigravity transcript.jsonl: PLANNER_RESPONSE records carry per-request usage."""
+
+    def __init__(self, path: str, conv_id: str):
+        self.conv_id = conv_id
+        super().__init__(path)
+
+    def on_reset(self):
+        self.entries: dict = {}   # step_index -> (ts, model, in, cache_read, out); last write wins
+        self.last_ts = 0.0
+        self.last_ctx = 0
+        self.last_model = None
+
+    def feed(self, o):
+        if o.get("type") != "PLANNER_RESPONSE":
+            return
+        step, ts = o.get("step_index"), parse_ts(o.get("created_at"))
+        if step is None or ts is None:
+            return
+        tin = o.get("input_tokens") or 0
+        cr = o.get("cache_read_tokens") or 0
+        model = o.get("model")
+        self.entries[step] = (ts, model, tin, cr, o.get("output_tokens") or 0)
+        if ts >= self.last_ts:    # input_tokens excludes cached: context = in + cache_read
+            self.last_ts, self.last_model, self.last_ctx = ts, model, tin + cr
+
+
+class CodexFile(Tail):
+    def __init__(self, path: str, horizon: float = 2 * RATE_WINDOW):
+        self.horizon = horizon        # keep snapshots this far back (>= board window)
+        super().__init__(path)
+
+    def on_reset(self):
+        self.sid = None
+        self.cwd = None
+        self.originator = None
+        self.model = None
+        self.total = (0, 0, 0)       # input (incl cached), cached, output
+        self.last_ctx = 0
+        self.window = None
+        self.last_ts = 0.0
+        self.rate_limits = None       # latest token_count rate_limits payload
+        self.rate_ts = 0.0
+        self.points: list = []        # (ts, total) snapshots
+        self.trimmed = False
+
+    def feed(self, o):
+        t, p = o.get("type"), o.get("payload")
+        if not isinstance(p, dict):
+            return
+        if t == "session_meta":
+            self.sid = p.get("id")
+            self.cwd = p.get("cwd") or self.cwd
+            self.originator = p.get("originator")
+        elif t == "turn_context":
+            self.model = p.get("model") or self.model
+            self.cwd = self.cwd or p.get("cwd")
+        elif t == "event_msg" and p.get("type") == "token_count":
+            rl, rts = p.get("rate_limits"), parse_ts(o.get("timestamp"))
+            if isinstance(rl, dict) and rts is not None and rts >= self.rate_ts:
+                self.rate_limits, self.rate_ts = rl, rts
+            info = p.get("info")
+            if not isinstance(info, dict):
+                return
+            tu, ts = info.get("total_token_usage"), parse_ts(o.get("timestamp"))
+            if not isinstance(tu, dict) or ts is None:
+                return
+            self.total = (tu.get("input_tokens") or 0, tu.get("cached_input_tokens") or 0,
+                          tu.get("output_tokens") or 0)
+            lu = info.get("last_token_usage")
+            if isinstance(lu, dict):
+                self.last_ctx = lu.get("input_tokens") or 0
+            self.window = info.get("model_context_window") or self.window
+            self.last_ts = max(self.last_ts, ts)
+            self.points.append((ts, self.total))
+            while len(self.points) > 1 and self.points[1][0] < ts - self.horizon:
+                self.points.pop(0)
+                self.trimmed = True
+
+    def total_at(self, t: float) -> tuple:
+        """Cumulative usage as of t: the last snapshot at or before t."""
+        base = (0, 0, 0)
+        for ts, tot in self.points:
+            if ts > t:
+                break
+            base = tot
+        if self.trimmed and self.points and self.points[0][0] > t:
+            base = self.points[0][1]
+        return base
+
+
+# --------------------------------------------------------------------------- rows
+@dataclass
+class Row:
+    kind: str                 # claude | sub | codex | agy | local
+    key: str
+    label: str
+    project: str
+    model: str
+    ctx: int
+    tin: int
+    cw: int
+    cr: int
+    out: int
+    cost: float | None
+    rate: float               # tokens / min over last 10 min
+    rate_cost: float | None   # $ spent in last 10 min
+    last_ts: float
+    parent: str | None = None
+    originator: str | None = None
+    session_id: str | None = None
+
+
+def short_model(m: str | None) -> str:
+    m = m or "?"
+    return m[len("claude-"):] if m.startswith("claude-") else m
+
+
+def project_of(cwd: str | None, home: str) -> str:
+    if not cwd:
+        return "?"
+    if "/.worktrees/" in cwd:
+        return os.path.basename(cwd.split("/.worktrees/")[0])
+    return "~" if cwd.rstrip("/") == home.rstrip("/") else os.path.basename(cwd.rstrip("/")) or "/"
+
+
+def label_for(kind, *, session_id=None, cwd=None, ledger_by_session=None, home="",
+              orch_dir="", meta=None) -> str:
+    if kind == "sub":
+        meta = meta or {}
+        d = (meta.get("description") or "").strip()
+        s = f"↳ {meta.get('agentType') or 'agent'}" + (f": {d}" if d else "")
+        return s if len(s) <= 40 else s[:39] + "…"
+    base = os.path.basename((cwd or "").rstrip("/")) or "?"
+    if kind == "codex":
+        return f"codex {base}"
+    if kind == "local":
+        return f"local {'~' if home and cwd and cwd.rstrip('/') == home.rstrip('/') else base}"
+    if kind == "agy":
+        if cwd:
+            return f"agy {'~' if home and cwd.rstrip('/') == home.rstrip('/') else base}"
+        return f"agy {(session_id or '?')[:8]}"
+    t = (ledger_by_session or {}).get(session_id)
+    if t:
+        return f"worker {t}"
+    if cwd and "/.worktrees/" in cwd:
+        return f"worker {cwd.split('/.worktrees/')[1].split('/')[0]}"
+    if cwd and orch_dir and cwd.rstrip("/") == orch_dir.rstrip("/"):
+        return "orchestrator"
+    if cwd and home and cwd.rstrip("/") == home.rstrip("/"):
+        return "claude ~"
+    return f"claude {base}"
+
+
+def load_agy_history(path: str) -> dict:
+    """conversationId -> workspace from history.jsonl (latest line wins; bad lines ignored)."""
+    out: dict = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(o, dict) and isinstance(o.get("conversationId"), str) \
+                        and isinstance(o.get("workspace"), str) and o["workspace"]:
+                    out[o["conversationId"]] = o["workspace"]
+    except OSError:
+        pass
+    return out
+
+
+def load_ledger(path: str) -> dict:
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(d, dict) and isinstance(d.get("tasks"), dict):
+        d = d["tasks"]
+    return d if isinstance(d, dict) else {}
+
+
+@dataclass
+class Snapshot:
+    rows: list
+    start: float
+    end: float
+    total_cost: float | None
+    cost_partial: bool
+    total_tokens: int
+    rate: float
+    cost_per_hour: float
+    live: int
+
+
+class Board:
+    def __init__(self, claude_root, codex_root, ledger_path, prices: Prices, *,
+                 hours=5.0, home=None, orch_dir=None, agy_root=None,
+                 local_root=None):
+        self.claude_root, self.codex_root, self.ledger_path = claude_root, codex_root, ledger_path
+        self.agy_root = agy_root          # None disables Antigravity tracking
+        self.local_root = local_root      # None disables ask-local tracking
+        self._agy_mtime = None
+        self._agy_ws: dict = {}
+        self.prices, self.hours = prices, hours
+        self.home = home or os.path.expanduser("~")
+        self.orch_dir = orch_dir or os.path.join(self.home, "Workspace", "orchestrator")
+        self.files: dict[str, Tail] = {}
+        self._ledger_mtime = None
+        self._by_session: dict = {}
+        self._task_repo: dict = {}
+
+    # -- discovery
+    def _ledger(self):
+        try:
+            m = os.stat(self.ledger_path).st_mtime
+        except OSError:
+            m = None
+        if m != self._ledger_mtime:
+            self._ledger_mtime = m
+            led = load_ledger(self.ledger_path)
+            self._by_session = {v["session_id"]: v.get("task_id") or k for k, v in led.items()
+                                if isinstance(v, dict) and v.get("session_id")}
+            self._task_repo = {v["session_id"]: v.get("repo") for v in led.values()
+                               if isinstance(v, dict) and v.get("session_id")}
+
+    def _agy_history(self):
+        try:
+            m = os.stat(os.path.join(self.agy_root, "history.jsonl")).st_mtime
+        except OSError:
+            m = None
+        if m != self._agy_mtime:
+            self._agy_mtime = m
+            self._agy_ws = load_agy_history(os.path.join(self.agy_root, "history.jsonl"))
+
+    def _candidates(self, start: float, now: float):
+        pats = [(os.path.join(self.claude_root, "*", "*.jsonl"), "claude"),
+                (os.path.join(self.claude_root, "*", "*", "subagents", "agent-*.jsonl"), "sub")]
+        for pat, kind in pats:
+            for p in glob.iglob(pat):
+                yield p, kind
+        d = datetime.fromtimestamp(start).date() - timedelta(days=1)
+        end = datetime.fromtimestamp(now).date() + timedelta(days=1)
+        while d <= end:
+            pat = os.path.join(self.codex_root, f"{d:%Y}", f"{d:%m}", f"{d:%d}", "rollout-*.jsonl")
+            for p in glob.iglob(pat):
+                yield p, "codex"
+            d += timedelta(days=1)
+        if self.agy_root:
+            pat = os.path.join(self.agy_root, "brain", "*", ".system_generated", "logs",
+                               "transcript.jsonl")
+            for p in glob.iglob(pat):
+                yield p, "agy"
+        if self.local_root:
+            for p in glob.iglob(os.path.join(self.local_root, "runs", "*.jsonl")):
+                yield p, "local"
+
+    def _discover(self, start, now):
+        seen = set()
+        for p, kind in self._candidates(start, now):
+            try:
+                if os.stat(p).st_mtime < start:
+                    continue
+            except OSError:
+                continue
+            seen.add(p)
+            if p not in self.files:
+                if kind == "local":
+                    self.files[p] = LocalFile(p)
+                elif kind == "agy":
+                    self.files[p] = AgyFile(p, Path(p).parents[2].name)
+                elif kind == "codex":
+                    self.files[p] = CodexFile(p, max(self.hours * 3600, 2 * RATE_WINDOW))
+                elif kind == "sub":
+                    parent = Path(p).parent.parent.name
+                    self.files[p] = ClaudeFile(p, Path(p).stem, parent)
+                else:
+                    self.files[p] = ClaudeFile(p, Path(p).stem)
+        for p in list(self.files):
+            if p not in seen:
+                del self.files[p]
+        return seen
+
+    # -- aggregation
+    def refresh(self, now: float | None = None) -> Snapshot:
+        now = time.time() if now is None else now
+        start = now - self.hours * 3600
+        self._ledger()
+        if self.agy_root:
+            self._agy_history()
+        self._discover(start, now)
+        rows = []
+        for p, f in self.files.items():
+            f.update()
+            if isinstance(f, ClaudeFile):
+                r = self._claude_row(f, start, now)
+            elif isinstance(f, AgyFile):
+                r = self._agy_row(f, start, now)
+            elif isinstance(f, LocalFile):
+                r = self._local_row(f, start, now)
+            else:
+                r = self._codex_row(f, start, now)
+            if r:
+                rows.append(r)
+        rows = self._order(rows, now)
+        # agy is quota-based and local is free (no $): neither adds to the total nor makes it partial
+        priced = [r for r in rows if r.kind not in ("agy", "local")]
+        known = [r.cost for r in priced if r.cost is not None]
+        rc = [r.rate_cost for r in rows if r.rate_cost is not None]
+        return Snapshot(rows, start, now, sum(known) if known else None,
+                        len(known) != len(priced), sum(r.tin + r.cw + r.cr + r.out for r in rows),
+                        sum(r.rate for r in rows), sum(rc) * 6.0,
+                        sum(1 for r in rows if now - r.last_ts < 120))
+
+    def _claude_row(self, f: ClaudeFile, start, now):
+        cutoff = now - RATE_WINDOW
+        tot: dict = {}
+        rec: dict = {}
+        last = 0.0
+        for ts, model, tin, cw5, cw1h, cr, out in f.entries.values():
+            if ts < start:
+                continue
+            last = max(last, ts)
+            a = tot.setdefault(model, [0, 0, 0, 0, 0])
+            for i, v in enumerate((tin, cw5, cw1h, cr, out)):
+                a[i] += v
+            if ts >= cutoff:
+                b = rec.setdefault(model, [0, 0, 0, 0, 0])
+                for i, v in enumerate((tin, cw5, cw1h, cr, out)):
+                    b[i] += v
+        if not tot:
+            return None
+        cost, rcost = 0.0, 0.0
+        for model, a in tot.items():
+            c = cost_claude(self.prices, model, *a)
+            cost = None if (cost is None or c is None) else cost + c
+        for model, a in rec.items():
+            c = cost_claude(self.prices, model, *a)
+            rcost = None if (rcost is None or c is None) else rcost + c
+        s = [sum(a[i] for a in tot.values()) for i in range(5)]
+        rate = sum(sum(a) for a in rec.values()) / (RATE_WINDOW / 60)
+        sub = f.parent is not None
+        if sub and not f.meta:
+            try:
+                f.meta = json.loads(Path(f.path[:-6] + ".meta.json").read_text())
+            except (OSError, ValueError):
+                pass
+        if sub:
+            label = label_for("sub", meta=f.meta)
+        else:
+            label = label_for("claude", session_id=f.session_id, cwd=f.cwd,
+                              ledger_by_session=self._by_session, home=self.home,
+                              orch_dir=self.orch_dir)
+        project = self._task_repo.get(f.session_id) or project_of(f.cwd, self.home)
+        model = f.last_model or (f.meta or {}).get("model")
+        return Row("sub" if sub else "claude", f.path, label, project, short_model(model),
+                   f.last_ctx, s[0], s[1] + s[2], s[3], s[4], cost, rate, rcost, last,
+                   parent=f.parent, session_id=f.session_id)
+
+    def _local_row(self, f: LocalFile, start, now):
+        st, en = f.start, f.end
+        ts = en.get("ts") or st.get("ts")
+        if not st or not ts or ts < start or ts > now:
+            return None
+        pin = en.get("prompt_tokens") or 0
+        pout = en.get("completion_tokens") or 0
+        cwd = st.get("cwd")
+        return Row("local", f.path, label_for("local", cwd=cwd, home=self.home),
+                   project_of(cwd, self.home), short_model(st.get("model")), pin, pin, 0, 0, pout,
+                   None, (pin + pout if ts >= now - RATE_WINDOW else 0) / (RATE_WINDOW / 60), None,
+                   ts, originator=st.get("caller"), session_id=st.get("run_id"))
+
+    def _agy_row(self, f: AgyFile, start, now):
+        cutoff = now - RATE_WINDOW
+        s = [0, 0, 0]
+        rec = 0
+        last = 0.0
+        for ts, _model, tin, cr, out in f.entries.values():
+            if ts < start or ts > now:
+                continue
+            last = max(last, ts)
+            s[0] += tin
+            s[1] += cr
+            s[2] += out
+            if ts >= cutoff:
+                rec += tin + cr + out
+        if not last:
+            return None
+        ws = self._agy_ws.get(f.conv_id)
+        return Row("agy", f.path, label_for("agy", session_id=f.conv_id, cwd=ws, home=self.home),
+                   project_of(ws, self.home), short_model(f.last_model), f.last_ctx,
+                   s[0], 0, s[1], s[2], None, rec / (RATE_WINDOW / 60), None, last,
+                   session_id=f.conv_id)
+
+    def _codex_row(self, f: CodexFile, start, now):
+        if not f.last_ts or f.last_ts < start:
+            return None
+        def since(t):
+            return tuple(max(0, a - b) for a, b in zip(f.total, f.total_at(t)))
+        i, c, o = since(start)
+        c = min(c, i)
+        rate = since(now - RATE_WINDOW)
+        return Row("codex", f.path, label_for("codex", cwd=f.cwd), project_of(f.cwd, self.home),
+                   short_model(f.model), f.last_ctx, i - c, 0, c, o,
+                   cost_codex(self.prices, f.model, i, c, o),
+                   (rate[0] + rate[2]) / (RATE_WINDOW / 60),
+                   cost_codex(self.prices, f.model, *rate), f.last_ts,
+                   originator=f.originator, session_id=f.sid)
+
+    @staticmethod
+    def _order(rows, now):
+        def keyf(r):
+            return (0 if now - r.last_ts < 120 else 1, -r.last_ts)
+        subs: dict = {}
+        mains = []
+        ids = {r.session_id for r in rows if r.kind != "sub"}
+        top = []
+        for r in rows:
+            if r.kind == "sub" and r.parent in ids:
+                subs.setdefault(r.parent, []).append(r)
+            else:
+                top.append(r)
+        out = []
+        for r in sorted(top, key=keyf):
+            out.append(r)
+            out.extend(sorted(subs.get(r.session_id, []), key=lambda s: -s.last_ts))
+        return out
+
+
+# --------------------------------------------------------------------------- plan limits
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+STALE_LOGIN = "stale — open Claude Code to refresh login"
+BAR_W = 8
+
+
+class LimitUnavailable(Exception):
+    """Source cannot be read; str(e) is the short reason shown dim next to 'n/a'."""
+
+
+@dataclass
+class Win:
+    used: float                  # percent used, 0-100
+    resets: float | None = None  # epoch seconds
+    label: str = ""              # window name, only for the "other" column
+
+
+@dataclass
+class LimitRow:
+    label: str
+    five: object = None          # Win | "off" | None (missing)
+    week: object = None
+    other: object = None
+    na: str | None = None        # source unavailable: short reason
+
+
+@dataclass
+class ProviderView:
+    rows: list
+    ts: float | None             # when the data was produced (None: not fetched yet)
+    interval: float
+
+
+def na_row(label: str, reason: str) -> LimitRow:
+    return LimitRow(label, na=reason)
+
+
+def used_color(pct: float) -> str:
+    return ROSE if pct >= 90 else AMBER if pct >= 70 else EMERALD
+
+
+def fmt_countdown(resets: float | None, now: float) -> str:
+    if resets is None:
+        return ""
+    s = int(resets - now)
+    if s <= 0:
+        return "now"
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    if d:
+        return f"{d}d{h}h"
+    if h:
+        return f"{h}h{m}m"
+    return f"{m}m" if m else "<1m"
+
+
+def window_label(minutes) -> str:
+    try:
+        n = int(minutes)
+    except (TypeError, ValueError):
+        return "?"
+    if n % 1440 == 0:
+        return f"{n // 1440}d"
+    return f"{n // 60}h" if n % 60 == 0 else f"{n}m"
+
+
+def _epoch(v) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    return parse_ts(v) if isinstance(v, str) else None
+
+
+def _pct(v) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def parse_claude_usage(data: dict) -> list[LimitRow]:
+    """/api/oauth/usage body -> rows. utilization is 0-100; resets_at is ISO-8601."""
+    def win(k):
+        w = data.get(k)
+        u = _pct(w.get("utilization")) if isinstance(w, dict) else None
+        return None if u is None else Win(u, _epoch(w.get("resets_at")))
+    rows = [LimitRow("Claude", five=win("five_hour"), week=win("seven_day"))]
+    for key, label in (("seven_day_opus", "  ↳ Opus wk"), ("seven_day_sonnet", "  ↳ Sonnet wk")):
+        w = win(key)
+        if w:
+            rows.append(LimitRow(label, week=w))
+    return rows
+
+
+def read_claude_login() -> tuple[str, float | None]:
+    """(accessToken, expiresAt epoch s) from the macOS keychain. Never log the token."""
+    import subprocess
+    try:
+        out = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+                             capture_output=True, text=True, timeout=10)
+        oauth = json.loads(out.stdout)["claudeAiOauth"]
+        token, exp = oauth["accessToken"], oauth.get("expiresAt")
+    except Exception:
+        raise LimitUnavailable("no Claude login in keychain") from None
+    return token, (exp / 1000.0 if isinstance(exp, (int, float)) else None)
+
+
+def fetch_claude(now: float | None = None) -> list[LimitRow]:
+    token, exp = read_claude_login()
+    if exp is not None and exp <= (time.time() if now is None else now):
+        raise LimitUnavailable(STALE_LOGIN)
+    req = urllib.request.Request(CLAUDE_USAGE_URL, headers={
+        "Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise LimitUnavailable(STALE_LOGIN if e.code in (401, 403) else f"http {e.code}") from None
+    except Exception as e:  # message may echo request details: report the type only
+        raise LimitUnavailable(f"fetch failed ({type(e).__name__})") from None
+    if not isinstance(data, dict):
+        raise LimitUnavailable("unexpected response")
+    return parse_claude_usage(data)
+
+
+def agy_label(group: str) -> str:
+    g = group.strip()
+    if g.lower().endswith(" models"):
+        g = g[:-len(" models")]
+    return "Agy " + g.replace(" and ", "+")
+
+
+def parse_agy_usage(text: str) -> list[LimitRow]:
+    """TSV `group, metric, value, reset`; values are REMAINING percent -> flipped to used."""
+    rows: dict[str, LimitRow] = {}
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        group, metric, value = parts[0].strip(), parts[1].strip().lower(), parts[2].strip()
+        reset = _epoch(parts[3].strip()) if len(parts) > 3 and parts[3].strip() else None
+        if value.lower() == "disabled":
+            cell = "off"
+        else:
+            try:
+                cell = Win(min(100.0, max(0.0, 100.0 - float(value.rstrip("%")))), reset)
+            except ValueError:
+                cell = None
+        row = rows.setdefault(group, LimitRow(agy_label(group)))
+        if "five hour" in metric:
+            row.five = cell
+        elif "weekly" in metric:
+            row.week = cell
+        elif isinstance(cell, Win):
+            cell.label = metric.replace(" limit remaining", "")
+            row.other = cell
+        else:
+            row.other = cell
+    return list(rows.values())
+
+
+def fetch_agy() -> list[LimitRow]:
+    import shutil
+    import subprocess
+    exe = shutil.which("agy") or os.path.expanduser("~/.local/bin/agy")
+    try:
+        out = subprocess.run([exe, "usage"], capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        raise LimitUnavailable("agy not found") from None
+    except subprocess.TimeoutExpired:
+        raise LimitUnavailable("agy usage timed out") from None
+    rows = parse_agy_usage(out.stdout) if out.returncode == 0 else []
+    if not rows:
+        raise LimitUnavailable("agy usage failed" if out.returncode else "agy usage empty")
+    return rows
+
+
+def parse_codex_rate_limits(rl) -> LimitRow | None:
+    """{"primary": {...}, "secondary": {...}|null} -> row, mapping by window_minutes."""
+    if not isinstance(rl, dict):
+        return None
+    row = LimitRow("Codex")
+    for k in ("primary", "secondary"):
+        w = rl.get(k)
+        used = _pct(w.get("used_percent")) if isinstance(w, dict) else None
+        if used is None:
+            continue
+        mins = w.get("window_minutes")
+        win = Win(used, _epoch(w.get("resets_at")))
+        if mins == 300:
+            row.five = win
+        elif mins == 10080:
+            row.week = win
+        else:
+            win.label = window_label(mins)
+            row.other = win
+    return row if (row.five or row.week or row.other) else None
+
+
+class CodexLimits:
+    """Latest rate_limits from the newest Codex rollout, tailed incrementally."""
+
+    def __init__(self, root: str):
+        self.root = root
+        self.tail: CodexFile | None = None
+
+    def _newest(self, n: int = 5) -> list[str]:
+        out: list[tuple[float, str]] = []
+        for y in sorted(glob.glob(os.path.join(self.root, "[0-9]*")), reverse=True):
+            for m in sorted(glob.glob(os.path.join(y, "[0-9]*")), reverse=True):
+                for d in sorted(glob.glob(os.path.join(m, "[0-9]*")), reverse=True):
+                    for p in glob.glob(os.path.join(d, "rollout-*.jsonl")):
+                        try:
+                            out.append((os.stat(p).st_mtime, p))
+                        except OSError:
+                            pass
+                    if len(out) >= n:
+                        return [p for _, p in sorted(out, reverse=True)[:n]]
+        return [p for _, p in sorted(out, reverse=True)[:n]]
+
+    def fetch(self) -> list[LimitRow]:
+        for p in self._newest():
+            if self.tail is None or self.tail.path != p:
+                self.tail = CodexFile(p)
+            self.tail.update()
+            row = parse_codex_rate_limits(self.tail.rate_limits)
+            if row:
+                return [row]
+        raise LimitUnavailable("no rate_limits in recent sessions")
+
+    def data_ts(self) -> float | None:
+        return self.tail.rate_ts if self.tail and self.tail.rate_ts else None
+
+
+class Provider:
+    def __init__(self, label: str, interval: float, fetch, data_ts=None):
+        self.label, self.interval, self.fetch = label, interval, fetch
+        self.data_ts = data_ts or (lambda: None)
+
+
+class Limits:
+    """Polls each provider in its own daemon thread; render reads last-known views."""
+
+    def __init__(self, providers: list[Provider]):
+        self.providers = providers
+        self.views: dict[str, ProviderView] = {
+            p.label: ProviderView([], None, p.interval) for p in providers}
+        self._stop = threading.Event()
+
+    def poll(self, p: Provider) -> None:
+        old = self.views[p.label]
+        try:
+            rows = p.fetch()
+            ts = p.data_ts() or time.time()
+        except LimitUnavailable as e:
+            rows, ts = [na_row(p.label, str(e))], time.time()
+        except Exception as e:
+            rows, ts = old.rows or [na_row(p.label, f"error ({type(e).__name__})")], \
+                old.ts or time.time()
+        self.views[p.label] = ProviderView(rows, ts, p.interval)
+
+    def poll_all(self) -> None:
+        ts = [threading.Thread(target=self.poll, args=(p,), daemon=True) for p in self.providers]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+    def start(self) -> None:
+        for p in self.providers:
+            threading.Thread(target=self._loop, args=(p,), daemon=True).start()
+
+    def _loop(self, p: Provider) -> None:
+        while not self._stop.is_set():
+            self.poll(p)
+            self._stop.wait(p.interval)
+
+    def snapshot(self) -> list[ProviderView]:
+        return [self.views[p.label] for p in self.providers] + [
+            ProviderView([na_row("Cursor", "(no official API)")], time.time(), 1e9)]
+
+
+def default_limits(codex_root: str) -> Limits:
+    cx = CodexLimits(codex_root)
+    return Limits([Provider("Claude", 60.0, fetch_claude),
+                   Provider("Antigravity", 120.0, fetch_agy),
+                   Provider("Codex", 30.0, cx.fetch, cx.data_ts)])
+
+
+# --------------------------------------------------------------------------- rendering
+def fmt_tok(n: float) -> str:
+    n = float(n)
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1e4:
+        return f"{n / 1e3:.0f}k"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f}k"
+    return f"{n:.0f}"
+
+
+def fmt_age(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m"
+    return f"{sec // 3600}h"
+
+
+def fmt_cost(c) -> str:
+    return "—" if c is None else f"${c:,.2f}"
+
+
+def ctx_color(ctx, budget):
+    return EMERALD if ctx < budget * 2 / 3 else AMBER if ctx <= budget else ROSE
+
+
+def _cell(c, now: float, width: int) -> "Text":
+    from rich.text import Text
+    t = Text()
+    if c == "off":
+        t.append("off", style="dim " + SLATE)
+    elif isinstance(c, Win):
+        if c.resets is not None and c.resets <= now:
+            t.append("—", style="dim " + SLATE)   # window already rolled over: value is stale
+        else:
+            col = used_color(c.used)
+            full = max(0, min(BAR_W, round(c.used / 100 * BAR_W)))
+            if c.label:
+                t.append(f"{c.label} ", style=SLATE)
+            t.append("█" * full, style=col)
+            t.append("░" * (BAR_W - full), style="dim " + SLATE)
+            t.append(f" {c.used:.0f}%", style=col)
+            cd = fmt_countdown(c.resets, now)
+            if cd:
+                t.append(f" {cd}", style=SLATE)
+    else:
+        t.append("—", style="dim " + SLATE)
+    t.truncate(width, pad=True)
+    return t
+
+
+def render_limits(views: list, now: float):
+    from rich.console import Group
+    from rich.text import Text
+    lw, cw = 16, 25
+    lines = [Text("plan limits (% used · resets in)", style=f"bold {SLATE}")]
+    hdr = Text(" " * lw, style=f"bold {SLATE}")
+    for h in ("5h", "weekly", "other"):
+        hdr.append(h.ljust(cw))
+    lines.append(hdr)
+    for v in views:
+        if v.ts is None:
+            lines.append(Text("…", style="dim " + SLATE))
+            continue
+        for i, r in enumerate(v.rows):
+            line = Text(r.label.ljust(lw), style="white" if r.label[0] != " " else VIOLET)
+            if r.na is not None:
+                line.append("n/a ", style=AMBER)
+                line.append(r.na, style="dim " + SLATE)
+            else:
+                for c in (r.five, r.week, r.other):
+                    line.append_text(_cell(c, now, cw))
+            if i == 0 and now - v.ts > v.interval:
+                line.append(f"· {fmt_age(now - v.ts)} ago", style="dim " + SLATE)
+            lines.append(line)
+    return Group(*lines)
+
+
+def render(snap: Snapshot, budget=120_000, now=None, limits=None):
+    from rich.console import Group
+    from rich.table import Table
+    from rich.text import Text
+    from rich import box
+    now = snap.end if now is None else now
+    hm = lambda t: datetime.fromtimestamp(t).strftime("%H:%M")
+    cost = fmt_cost(snap.total_cost) + ("+" if snap.cost_partial and snap.total_cost is not None else "")
+    head = Table.grid(padding=(0, 2))
+    head.add_row(Text("agentboard", style=f"bold {VIOLET}"),
+                 Text(f"window {hm(snap.start)} → {hm(snap.end)}", style=SLATE),
+                 Text(f"{snap.live} live", style=f"bold {EMERALD}" if snap.live else SLATE),
+                 Text(f"total {cost}", style=AMBER),
+                 Text(f"{fmt_tok(snap.total_tokens)} tok", style=VIOLET),
+                 Text(f"burn {fmt_tok(snap.rate)} tok/min · ${snap.cost_per_hour:.2f}/h", style=AMBER),
+                 Text(f"refreshed {datetime.fromtimestamp(now).strftime('%H:%M:%S')}", style=SLATE))
+    t = Table(box=box.SIMPLE_HEAD, header_style=f"bold {SLATE}", pad_edge=False, expand=False,
+              show_edge=False, style=SLATE)
+    t.add_column("", width=1)
+    t.add_column("agent", max_width=40, no_wrap=True, overflow="ellipsis")
+    t.add_column("project", max_width=18, no_wrap=True, overflow="ellipsis")
+    t.add_column("model", no_wrap=True)
+    for h in ("context", "in", "c-write", "c-read", "out", "cost", "tok/min", "age"):
+        t.add_column(h, justify="right", no_wrap=True)
+    for r in snap.rows:
+        age = now - r.last_ts
+        dot = Text("●", style=EMERALD) if age < 120 else Text("◐", style=AMBER) if age < 1800 \
+            else Text("○", style="dim " + SLATE)
+        lab = Text(r.label, style=VIOLET if r.kind == "sub" else
+                   (f"bold {EMERALD}" if r.label.startswith(("worker", "orch")) else "white"))
+        if r.originator:
+            lab.append(f" {r.originator}", style="dim " + SLATE)
+        pct = r.ctx / budget * 100
+        t.add_row(dot, lab, Text(r.project, style=SLATE), Text(r.model, style=VIOLET),
+                  Text(f"{fmt_tok(r.ctx)} {pct:.0f}%", style=ctx_color(r.ctx, budget)),
+                  fmt_tok(r.tin), fmt_tok(r.cw), fmt_tok(r.cr), fmt_tok(r.out),
+                  Text("quota", style=SLATE) if r.kind == "agy" else
+                  Text("local", style=SLATE) if r.kind == "local" else
+                  Text(fmt_cost(r.cost), style=AMBER if r.cost is not None else "dim"),
+                  fmt_tok(r.rate) if r.rate else Text("0", style="dim"), fmt_age(age))
+    if not snap.rows:
+        t.add_row("", Text("no agent activity in window", style=SLATE), *[""] * 11)
+    foot = Text("agy: quota-based · local: free · not in $ total · ctx budget "
+                f"{fmt_tok(budget)} · Ctrl-C to quit", style="dim " + SLATE)
+    if limits is not None:
+        return Group(head, Text(""), render_limits(limits, now), Text(""), t, foot)
+    return Group(head, Text(""), t, foot)
+
+
+# --------------------------------------------------------------------------- main
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="agentboard")
+    ap.add_argument("--hours", type=float, default=5.0)
+    ap.add_argument("--budget", type=int, default=120_000)
+    ap.add_argument("--interval", type=float, default=2.0)
+    ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-limits", action="store_true", help="hide the plan-limits panel")
+    a = ap.parse_args(argv)
+    from rich.console import Console
+    from rich.live import Live
+    home = os.path.expanduser("~")
+    env = os.environ.get
+    prices = Prices()
+    board = Board(env("AGENTBOARD_CLAUDE_ROOT", f"{home}/.claude/projects"),
+                  env("AGENTBOARD_CODEX_ROOT", f"{home}/.codex/sessions"),
+                  env("AGENTBOARD_LEDGER", f"{home}/Workspace/orchestrator/state/ledger.json"),
+                  prices, hours=a.hours, home=home,
+                  agy_root=env("AGENTBOARD_AGY_ROOT", f"{home}/.gemini/antigravity-cli"),
+                  local_root=env("AGENTBOARD_LOCAL_ROOT",
+                                 f"{home}/Workspace/orchestrator/state/local"))
+    limits = None if a.no_limits else default_limits(board.codex_root)
+    if a.once:
+        prices.refresh_if_stale()
+        if limits:
+            limits.poll_all()
+        con = Console(width=int(env("COLUMNS", 0)) or max(Console().width, 175))
+        con.print(render(board.refresh(), a.budget,
+                         limits=limits.snapshot() if limits else None))
+        return 0
+    prices.load_cache()
+    threading.Thread(target=prices.refresh_if_stale, daemon=True).start()
+    if limits:
+        limits.start()
+    lim = lambda: limits.snapshot() if limits else None
+    con = Console()
+    try:
+        snap = board.refresh()
+        with Live(render(snap, a.budget, limits=lim()), console=con, screen=True, refresh_per_second=2,
+                  auto_refresh=True) as live:
+            while True:
+                time.sleep(a.interval)
+                live.update(render(board.refresh(), a.budget, limits=lim()))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

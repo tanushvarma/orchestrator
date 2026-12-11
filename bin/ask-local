@@ -1,0 +1,1027 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["textual>=0.85"]
+# ///
+"""ask-local: run one prompt on the local llama-server as an orchestrator agent.
+
+Any agent (Claude, agy, codex, cursor, a script) or the user calls it the same way:
+    ask-local "prompt"                 # or: cat notes.md | ask-local "summarize this"
+    ask-local -m <name> "prompt"       # pick a model from local-models.json (default: registry default)
+    ask-local --think "prompt"         # enable thinking for this call (default: the model's registry value, off)
+    ask-local --start [name]           # load a model (default: registry default), then exit
+    ask-local --chat                   # full-screen chat app (Ctrl-O model, Ctrl-T thinking,
+                                       # Ctrl-C cancel; /model /think /reset /exit)
+    ask-local --to-chat [FILE|-]       # hand a self-contained brief to the user's running chat: it
+                                       # previews in the transcript (never auto-sent); stdin by default
+    ask-local --last-reply             # print the local model's last reply in the current handoff
+                                       # thread (exit 4 if no thread / no reply yet); never prints
+                                       # other chat content
+    ask-local --status | --stop
+
+Models live in local-models.json (repo root): name -> gguf path + llama-server flags, plus
+optional "thinking" (bool, default false) and "max_tokens" (int, default 1024). Every request
+sends enable_thinking and max_tokens explicitly; a reply cut off by the cap prints a note.
+Each call appends a start and an end record to state/local/runs/<run_id>.jsonl
+(chat turns too, caller "chat"). orch-hud (slaves tab) and agentboard (usage tab) read
+those files. The server starts on demand (chat: on the first message) and a detached
+watcher stops it after LOCAL_LLM_IDLE_S idle seconds. Asking for a model other than the
+loaded one (-m, --start, or the chat) waits for every in-flight run, from any process, to
+finish and then swaps the server; it never kills a run.
+
+Env: LOCAL_LLM_MODEL (registry NAME, overrides the default), LOCAL_LLM_REGISTRY (registry
+file), LOCAL_LLM_PORT (8080), LOCAL_LLM_IDLE_S (600), LOCAL_LLM_ARGS (extra llama-server
+flags appended after the registry's), LOCAL_LLM_SYSTEM (system prompt), LOCAL_LLM_MAX_TOKENS
+(output cap; overrides the registry's max_tokens, default 1024),
+ASK_LOCAL_CALLER (override caller label).
+Handoff files (state/local/handoff/): inbox.md (brief waiting for the chat), thread (active
+handoff thread id), last_reply.md (latest reply in that thread). chat.pid marks a running chat.
+Exit: 0 ok, 2 empty prompt/unknown model, 3 server failed or wait timed out, 4 request failed, 130 cancelled.
+"""
+import asyncio
+import fcntl
+import json
+import os
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from rich.text import Text
+from textual import work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Collapsible, Input, Markdown, OptionList, Static
+from textual.widgets.option_list import Option
+
+HUB = Path(__file__).resolve().parent.parent
+STATE = HUB / "state" / "local"
+RUNS = STATE / "runs"
+PIDFILE = STATE / "server.pid"
+LOCKFILE = STATE / "server.lock"
+LAST_USED = STATE / "last_used"
+LOG = STATE / "server.log"
+MODELFILE = STATE / "server.model"
+
+env = os.environ.get
+PORT = int(env("LOCAL_LLM_PORT", "8080"))
+URL = f"http://127.0.0.1:{PORT}"
+IDLE_S = int(env("LOCAL_LLM_IDLE_S", "600"))
+START_TIMEOUT_S = 300
+WATCH_EVERY_S = 30
+WAIT_POLL_S = 1.0     # re-check for in-flight runs while a model switch waits
+WAIT_TIMEOUT_S = 3600  # longest in-flight run (request timeout)
+IN_FLIGHT = ("start", "running")  # last events that count as a live run; "waiting" does not
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "env", "timeout", "nice"}
+
+
+class Fail(Exception):
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code = code
+
+
+class Cancelled(Fail):
+    """The caller cancelled the run (chat Ctrl-C)."""
+
+    def __init__(self, msg: str = "cancelled"):
+        super().__init__(130, msg)
+
+
+class ComputeError(Fail):
+    """llama-server answered 500 "Compute error" (Metal failure; /health stays 200)."""
+
+
+def load_registry() -> dict:
+    path = Path(env("LOCAL_LLM_REGISTRY") or HUB / "local-models.json")
+    try:
+        reg = json.loads(path.read_text())
+        reg["models"], reg["default"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Fail(3, f"model registry unreadable ({path}): {e}")
+    return reg
+
+
+def resolve_model(name: str | None = None) -> tuple[str, str, list[str]]:
+    """(registry name, expanded gguf path, llama-server args) for name, env override or default."""
+    reg = load_registry()
+    name = name or env("LOCAL_LLM_MODEL") or reg["default"]
+    spec = reg["models"].get(name)
+    if spec is None:
+        raise Fail(2, f"unknown model {name}; known: {', '.join(reg['models'])}")
+    return name, str(Path(spec["path"]).expanduser()), shlex.split(spec.get("args", ""))
+
+
+DEFAULT_MAX_TOKENS = 1024
+
+
+def model_spec(name: str) -> dict:
+    try:
+        return load_registry()["models"].get(name) or {}
+    except Fail:
+        return {}
+
+
+def model_thinking(name: str) -> bool:
+    return bool(model_spec(name).get("thinking", False))
+
+
+def max_tokens_for(name: str) -> int:
+    """Output cap: env LOCAL_LLM_MAX_TOKENS > registry max_tokens > 1024."""
+    if env("LOCAL_LLM_MAX_TOKENS"):
+        return int(env("LOCAL_LLM_MAX_TOKENS"))
+    return int(model_spec(name).get("max_tokens") or DEFAULT_MAX_TOKENS)
+
+
+def _truncation_note(name: str) -> str:
+    return f"ask-local: reply truncated at {max_tokens_for(name)} tokens (LOCAL_LLM_MAX_TOKENS to raise)"
+
+
+def _loaded_model() -> str | None:
+    try:
+        return MODELFILE.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _handoff_dir() -> Path:
+    return STATE / "handoff"
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _chat_running() -> bool:
+    try:
+        return _alive(int((STATE / "chat.pid").read_text().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def to_chat(text: str) -> int:
+    if not text.strip():
+        print("ask-local: empty brief", file=sys.stderr)
+        return 2
+    _atomic_write(_handoff_dir() / "inbox.md", text)
+    if not _chat_running():
+        print("ask-local: no local chat running; brief will load when you start "
+              "`ask-local --chat`", file=sys.stderr)
+    return 0
+
+
+def last_reply() -> int:
+    d = _handoff_dir()
+    if not (d / "thread").exists():
+        print("ask-local: no handoff thread", file=sys.stderr)
+        return 4
+    try:
+        reply = (d / "last_reply.md").read_text()
+    except OSError:
+        print("ask-local: handoff thread has no reply yet", file=sys.stderr)
+        return 4
+    print(reply)
+    return 0
+
+
+def _end_handoff() -> None:
+    for name in ("thread", "last_reply.md"):
+        (_handoff_dir() / name).unlink(missing_ok=True)
+
+
+def _server_pid() -> int | None:
+    try:
+        pid = int(PIDFILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if _alive(pid) else None
+
+
+def _healthy() -> bool:
+    try:
+        with urllib.request.urlopen(f"{URL}/health", timeout=2) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _touch_last_used() -> None:
+    LAST_USED.parent.mkdir(parents=True, exist_ok=True)
+    LAST_USED.touch()
+
+
+def _record(path: Path, **fields) -> None:
+    with open(path, "a") as f:
+        f.write(json.dumps({"ts": time.time(), **fields}) + "\n")
+
+
+def _last_event(path: Path) -> dict:
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return {}
+    for line in reversed(lines):
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    return {}
+
+
+def _busy(exclude_pid: int | None = None) -> bool:
+    """True if any run is in flight (last event start/running, process alive), ignoring
+    exclude_pid's own runs. A run waiting for a model switch is not in flight: two waiters
+    for different models must not block each other."""
+    cutoff = time.time() - 86400
+    for p in RUNS.glob("*.jsonl"):
+        try:
+            if p.stat().st_mtime < cutoff:
+                continue
+        except OSError:
+            continue
+        ev = _last_event(p)
+        pid = int(ev.get("pid") or 0)
+        if ev.get("event") in IN_FLIGHT and pid != exclude_pid and _alive(pid):
+            return True
+    return False
+
+
+def _caller() -> str:
+    """Name of the agent that called us: first non-shell ancestor process."""
+    if env("ASK_LOCAL_CALLER"):
+        return env("ASK_LOCAL_CALLER")
+    pid = os.getppid()
+    for _ in range(5):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            break
+        if not out:
+            break
+        ppid, _, comm = out.partition(" ")
+        words = comm.split()  # some agents rewrite their process title ("claude bg-spare")
+        name = os.path.basename(words[0]).lstrip("-") if words else ""
+        if name and name not in SHELLS:
+            return name
+        pid = int(ppid)
+    return "shell"
+
+
+def start_server(name: str, path: str, args: list[str]) -> None:
+    if not Path(path).is_file():
+        raise Fail(3, f"model not found: {path}")
+    _touch_last_used()  # the idle clock starts now, not at the first finished request
+    cmd = ["llama-server", "-m", path, "--host", "127.0.0.1", "--port", str(PORT),
+           "--alias", name, *args, *shlex.split(env("LOCAL_LLM_ARGS", ""))]
+    with open(LOG, "ab") as log:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                    start_new_session=True)
+        except FileNotFoundError:
+            raise Fail(3, "llama-server not on PATH (brew install llama.cpp)")
+    PIDFILE.write_text(str(proc.pid))
+    MODELFILE.write_text(name)
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--idle-watch",
+                      str(proc.pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def ensure_server(name: str | None = None, on_wait=None, cancel=None) -> None:
+    """Make `name` the loaded, healthy model. A different loaded model is swapped only
+    once no other run is in flight: until then we wait (lock released) instead of
+    failing. on_wait(loaded) fires when waiting begins, on_wait(None) when it ends;
+    cancel (threading.Event) aborts the wait or the load with Cancelled."""
+    name, path, args = resolve_model(name)
+    STATE.mkdir(parents=True, exist_ok=True)
+    waited, deadline = None, time.time() + WAIT_TIMEOUT_S
+    try:
+        while True:
+            blocked = _try_ensure(name, path, args, cancel)
+            if blocked is None:
+                return
+            if waited is None:
+                waited = blocked
+                if on_wait:
+                    on_wait(blocked)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if time.time() > deadline:
+                raise Fail(3, f"timed out waiting for runs on model {blocked} to finish")
+            time.sleep(WAIT_POLL_S)
+    finally:
+        if waited is not None and on_wait:
+            on_wait(None)
+
+
+def _try_ensure(name: str, path: str, args: list[str], cancel) -> str | None:
+    """One locked attempt. Returns None when the server is ready, else the loaded model
+    whose in-flight runs block the switch."""
+    with open(LOCKFILE, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one starter at a time; others wait, then see it healthy
+        healthy = _healthy()
+        if healthy or _server_pid() is not None:
+            loaded = _loaded_model()  # None: started outside ask-local, assume it fits
+            if loaded in (None, name):
+                if healthy:
+                    return None
+            elif _busy(exclude_pid=os.getpid()):
+                return loaded
+            else:
+                stop_server()
+        if _server_pid() is None:
+            start_server(name, path, args)
+        deadline = time.time() + START_TIMEOUT_S
+        while time.time() < deadline:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            if _healthy():
+                return None
+            if _server_pid() is None:
+                raise Fail(3, f"llama-server exited while loading; see {LOG}")
+            time.sleep(1)
+        raise Fail(3, f"llama-server not ready after {START_TIMEOUT_S}s; see {LOG}")
+
+
+def stop_server() -> bool:
+    pid = _server_pid()
+    if pid is None:
+        PIDFILE.unlink(missing_ok=True)
+        MODELFILE.unlink(missing_ok=True)
+        return False
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(40):
+        if not _alive(pid):
+            break
+        time.sleep(0.5)
+    else:
+        os.kill(pid, signal.SIGKILL)
+    PIDFILE.unlink(missing_ok=True)
+    MODELFILE.unlink(missing_ok=True)
+    return True
+
+
+def idle_watch(pid: int) -> None:
+    while True:
+        time.sleep(WATCH_EVERY_S)
+        if not _alive(pid) or _server_pid() != pid:
+            return
+        if _busy():
+            continue
+        try:
+            idle = time.time() - LAST_USED.stat().st_mtime
+        except OSError:
+            idle = IDLE_S
+        if idle >= IDLE_S:
+            stop_server()
+            return
+
+
+def _request(name: str, messages: list[dict], on_delta=None, think: bool = False,
+             cancel=None) -> tuple:
+    """POST one chat completion. on_delta(kind, text) switches to SSE streaming
+    (kind is "content" or "reasoning"). Returns (reply, prompt_tokens, completion_tokens,
+    tok_per_s, finish_reason)."""
+    body = {"model": name, "messages": messages, "max_tokens": max_tokens_for(name),
+            "chat_template_kwargs": {"enable_thinking": bool(think)}}
+    if on_delta:
+        body.update(stream=True, stream_options={"include_usage": True})
+    req = urllib.request.Request(f"{URL}/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=3600) as r:
+            if not on_delta:
+                resp = json.load(r)
+                choice = (resp.get("choices") or [{}])[0]
+                reply = choice.get("message", {}).get("content") or ""
+                finish = choice.get("finish_reason")
+                usage, timings = resp.get("usage") or {}, resp.get("timings") or {}
+            else:
+                reply, usage, timings, finish = _read_sse(r, on_delta, cancel)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        if e.code == 500 and "Compute error" in text:
+            raise ComputeError(4, f"compute error: {text[:200]}")
+        raise Fail(4, f"request failed: HTTP {e.code} {text[:200]}")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise Fail(4, f"request failed: {e}")
+    pin = int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0)
+    pout = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+    tps = float(timings.get("predicted_per_second") or 0) or (pout / max(time.time() - t0, 1e-6))
+    return reply, pin, pout, tps, finish
+
+
+def _read_sse(r, on_delta, cancel=None) -> tuple[str, dict, dict, str | None]:
+    reply, usage, timings, finish = "", {}, {}, None
+    for raw in r:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()  # leaving the with-block closes the socket; llama-server aborts
+        line = raw.decode(errors="replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            continue
+        usage = chunk.get("usage") or usage
+        timings = chunk.get("timings") or timings
+        choice = (chunk.get("choices") or [{}])[0]
+        finish = choice.get("finish_reason") or finish
+        delta = choice.get("delta") or {}
+        if delta.get("reasoning_content"):
+            on_delta("reasoning", delta["reasoning_content"])
+        if delta.get("content"):
+            reply += delta["content"]
+            on_delta("content", delta["content"])
+    return reply, usage, timings, finish
+
+
+def run_logged(prompt: str, name: str, messages: list[dict], caller: str,
+               on_delta=None, think: bool = False, on_wait=None, cancel=None) -> tuple:
+    """One logged call: start record, ensure server (waiting out in-flight runs on another
+    model; "waiting"/"running" records mark that), request (restart once on a Metal
+    compute error), end record. Shared by one-shot ask() and chat turns."""
+    RUNS.mkdir(parents=True, exist_ok=True)
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    path = RUNS / f"{run_id}.jsonl"
+    n = 1
+    while path.exists():  # chat logs several turns per second-resolution id and pid
+        n += 1
+        path = RUNS / f"{run_id}-{n}.jsonl"
+    run_id = path.stem
+    _record(path, event="start", run_id=run_id, pid=os.getpid(), model=name, cwd=os.getcwd(),
+            caller=caller, prompt=prompt[:2000])
+    _touch_last_used()
+    status, pin, pout, reply, err, tps, finish = "cancelled", 0, 0, "", "", 0.0, None
+
+    def waiting(loaded):
+        _record(path, event="waiting" if loaded else "running", run_id=run_id, pid=os.getpid(),
+                loaded=loaded)
+        if on_wait:
+            on_wait(loaded)
+
+    try:
+        ensure_server(name, waiting, cancel)
+        try:
+            reply, pin, pout, tps, finish = _request(name, messages, on_delta, think, cancel)
+        except ComputeError:
+            stop_server()
+            ensure_server(name, waiting, cancel)
+            reply, pin, pout, tps, finish = _request(name, messages, on_delta, think, cancel)
+        status = "ok"
+        return reply, pin, pout, tps, finish
+    except Cancelled:
+        raise  # status stays "cancelled"
+    except Fail as e:
+        status, err = "error", str(e)
+        raise
+    finally:
+        _record(path, event="end", run_id=run_id, status=status, prompt_tokens=pin,
+                completion_tokens=pout, reply=reply[:4000], error=err)
+        _touch_last_used()
+
+
+def _system_msgs() -> list[dict]:
+    return [{"role": "system", "content": env("LOCAL_LLM_SYSTEM")}] if env("LOCAL_LLM_SYSTEM") else []
+
+
+def _say_waiting(loaded: str | None) -> None:
+    if loaded:
+        print(f"ask-local: waiting for in-flight runs on {loaded} to finish before switching model",
+              file=sys.stderr)
+
+
+def ask(prompt: str, model: str | None = None, think: bool | None = None) -> str:
+    """think None: the model's registry value; True (--think) forces it on."""
+    name = resolve_model(model)[0]
+    msgs = _system_msgs() + [{"role": "user", "content": prompt}]
+    reply, _, _, _, finish = run_logged(prompt, name, msgs, _caller(), on_wait=_say_waiting,
+                                        think=model_thinking(name) if think is None else think)
+    if finish == "length":
+        print(_truncation_note(name), file=sys.stderr)
+    return reply
+
+
+def server_snapshot() -> dict:
+    """The server's real state from disk and /health: stopped | starting | ready | busy,
+    plus the loaded model (None when stopped)."""
+    pid, healthy = _server_pid(), _healthy()
+    if healthy:
+        state = "busy" if _busy() else "ready"
+    else:
+        state = "starting" if pid else "stopped"
+    return {"state": state, "loaded": _loaded_model() if (healthy or pid) else None}
+
+
+def server_ctx() -> int | None:
+    """Context window of the running llama-server (/props), None if unknown."""
+    try:
+        with urllib.request.urlopen(f"{URL}/props", timeout=2) as r:
+            props = json.load(r)
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    n = props.get("n_ctx") or (props.get("default_generation_settings") or {}).get("n_ctx")
+    return int(n) if n else None
+
+
+def _k(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def chat_turn(name: str, history: list[dict], text: str, think: bool = False, on_delta=None,
+              on_wait=None, cancel=None) -> tuple:
+    """One streamed, logged chat turn (caller "chat"). history gains the exchange only if
+    the reply completes. on_delta(kind, text) gets "reasoning"/"content" chunks.
+    Returns (reply, prompt_tokens, completion_tokens, tok_per_s, finish_reason)."""
+    messages = _system_msgs() + history + [{"role": "user", "content": text}]
+    res = run_logged(text, name, messages, "chat", on_delta=on_delta or (lambda *_: None),
+                     think=think, on_wait=on_wait, cancel=cancel)
+    history += [{"role": "user", "content": text}, {"role": "assistant", "content": res[0]}]
+    return res
+
+
+class ModelScreen(ModalScreen):
+    """Modal list of registry models; dismisses with the chosen name or None."""
+
+    BINDINGS = [Binding("escape", "close", "close")]
+
+    def __init__(self, names: list[str], current: str):
+        super().__init__()
+        self.names, self.current = names, current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="picker"):
+            yield Static("model  (enter = choose, esc = close)", id="picker-title")
+            yield OptionList(*[Option(n, id=n) for n in self.names], id="picker-list")
+
+    def on_mount(self) -> None:
+        picker = self.query_one(OptionList)
+        picker.highlighted = self.names.index(self.current) if self.current in self.names else 0
+        picker.focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+PROMPT_PLACEHOLDER = ("message   /model /think /reset /exit   "
+                      "ctrl-o model  ctrl-t thinking  ctrl-c cancel")
+HANDOFF_PLACEHOLDER = "[handoff brief: Enter to send]"
+
+
+class LocalChatApp(App):
+    """Full-screen chat with the local model. History lives in memory only; the only
+    thing written to disk is each turn's run record (state/local/runs)."""
+
+    TITLE = "ask-local chat"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("ctrl+o", "pick_model", "model", priority=True),
+        Binding("ctrl+t", "toggle_think", "thinking", priority=True),
+        Binding("ctrl+c", "cancel", "cancel/quit", priority=True),
+    ]
+    CSS = """
+    Screen { background: ansi_default; color: #f8fafc; layout: vertical; }
+    Horizontal, Vertical, VerticalScroll, Static, Input, Markdown, MarkdownBlock,
+    Collapsible, OptionList { background: transparent; }
+    #header { height: 3; border: round #334155; padding: 0 1; color: #f8fafc; }
+    #log {
+        height: 1fr; padding: 0 1; background: transparent;
+        scrollbar-size: 1 1;
+        scrollbar-background: transparent; scrollbar-background-hover: transparent;
+        scrollbar-background-active: transparent;
+        scrollbar-color: #334155; scrollbar-color-hover: #475569; scrollbar-color-active: #7dd3fc;
+    }
+    .user { color: #34d399; margin: 1 0 0 0; }
+    .model, .model MarkdownBlock { color: #38bdf8; }
+    .model { margin: 0; padding: 0; }
+    .handoff { height: auto; border-left: thick #fbbf24; padding: 0 1; margin: 1 0 0 0; }
+    .handoff-title { color: #fbbf24; text-style: bold; }
+    .handoff Markdown, .handoff MarkdownBlock { color: #fbbf24; }
+    .notice, .meta { color: #fbbf24; text-style: dim; }
+    Collapsible { border-top: none; padding: 0 0 0 1; margin: 0; }
+    CollapsibleTitle { color: #fbbf24; background: transparent; padding: 0; }
+    CollapsibleTitle:hover, CollapsibleTitle:focus { background: transparent; color: #fbbf24; }
+    .think { color: #fbbf24; text-style: dim; }
+    #status { height: 1; color: #fbbf24; padding: 0 1; }
+    Input { background: transparent; color: #f8fafc; border: round #34d399; }
+    Input:focus { background: transparent; border: round #34d399; }
+    ModelScreen { align: center middle; background: transparent; }
+    #picker { width: 48; height: auto; max-height: 16; border: round #7dd3fc; padding: 0 1; }
+    #picker-title { color: #7dd3fc; }
+    OptionList { border: none; }
+    """
+
+    def __init__(self, poll_s: float = 2.0):
+        super().__init__()
+        self.poll_s = poll_s
+        self.history: list[dict] = []
+        self.ctx_used, self.n_ctx, self._ctx_for = 0, None, None  # tokens in context / window / model it's for
+        self.notices: list[str] = []
+        self.busy = self.waiting = False
+        self.last_reply = self.last_thinking = ""
+        self.header_plain = ""
+        self.cancel_ev = threading.Event()
+        self.snap = server_snapshot()
+        self._last_loaded = self.snap["loaded"]
+        default = resolve_model(None)[0]
+        models = load_registry()["models"]
+        self.model = self._last_loaded if self._last_loaded in models else default
+        self.think = model_thinking(self.model)
+        self._md = self._stream = self._think_box = self._think_text = None
+        self.handoff_pending = False  # a Claude brief is loaded in the input, not yet sent
+        self.handoff_active = False   # a handoff thread is live: replies go to last_reply.md
+        self._handoff_text = ""
+
+    def compose(self) -> ComposeResult:
+        yield Static(id="header")
+        yield VerticalScroll(id="log")
+        yield Static(id="status")
+        yield Input(placeholder=PROMPT_PLACEHOLDER, id="prompt")
+
+    def on_mount(self) -> None:
+        # same trick as orch-hud: an ANSI-default theme keeps the terminal background visible
+        for candidate in ("textual-ansi", "ansi-dark"):
+            if candidate in self.available_themes:
+                self.theme = candidate
+                break
+        self.query_one("#log").anchor()
+        self.query_one("#prompt").focus()
+        self._render_header()
+        _atomic_write(STATE / "chat.pid", str(os.getpid()))
+        _end_handoff()  # a thread left by a crashed chat must not leak into this session
+        self._pickup_handoff()
+        self.set_interval(self.poll_s, self._poll)
+
+    def on_unmount(self) -> None:
+        _end_handoff()
+        try:
+            if (STATE / "chat.pid").read_text().strip() == str(os.getpid()):
+                (STATE / "chat.pid").unlink()
+        except OSError:
+            pass
+
+    # ---- handoff -----------------------------------------------------------
+    def _pickup_handoff(self) -> None:
+        inbox = _handoff_dir() / "inbox.md"
+        try:
+            text = inbox.read_text()
+            inbox.unlink()
+        except OSError:
+            return
+        if not text.strip():
+            return
+        self._handoff_text = text.strip()
+        inp = self.query_one("#prompt", Input)
+        inp.value, inp.placeholder = "", HANDOFF_PLACEHOLDER
+        self.handoff_pending = True
+        self.run_worker(self._add_handoff_preview(self._handoff_text), exclusive=False)
+        self._notice("Claude handoff ready — Enter to send, type to replace")
+
+    async def _add_handoff_preview(self, text: str) -> None:
+        box = Vertical(Static("Claude handoff", classes="handoff-title"),
+                       Markdown(text), classes="handoff")
+        await self.query_one("#log").mount(box)
+
+    def _discard_handoff(self) -> None:
+        self.handoff_pending = False
+        self._handoff_text = ""
+        self.query_one("#prompt", Input).placeholder = PROMPT_PLACEHOLDER
+
+    def _start_handoff(self) -> None:
+        self.history = []
+        self.ctx_used = 0
+        self.handoff_pending = False
+        self.handoff_active = True
+        _end_handoff()
+        _atomic_write(_handoff_dir() / "thread", f"{time.time_ns()}\n")
+        self._notice("handoff thread started: history cleared")
+
+    def _stop_handoff(self) -> None:
+        self.handoff_active = self.handoff_pending = False
+        _end_handoff()
+
+    # ---- header / polling -------------------------------------------------
+    async def _poll(self) -> None:
+        self._apply_snapshot(await asyncio.to_thread(server_snapshot))
+        loaded = self.snap["loaded"]
+        if self.snap["state"] in ("ready", "busy") and loaded != self._ctx_for:
+            n = await asyncio.to_thread(server_ctx)
+            if n:
+                self.n_ctx, self._ctx_for = n, loaded
+                self._render_header()
+        self._pickup_handoff()
+
+    def _apply_snapshot(self, snap: dict) -> None:
+        self.snap = snap
+        loaded = snap["loaded"]
+        if loaded and loaded != self._last_loaded:
+            self._last_loaded = loaded
+            if not self.busy and loaded != self.model and loaded in load_registry()["models"]:
+                self._adopt(loaded, f"model is now {loaded} (switched outside this chat): "
+                                    "history cleared, next turn uses it")
+        self._render_header()
+
+    def _adopt(self, name: str, why: str) -> None:
+        self.model, self.history, self.think = name, [], model_thinking(name)
+        self.ctx_used = 0
+        if self.handoff_active:
+            self._stop_handoff()
+        self._render_header()
+        self._notice(why)
+
+    def _render_header(self) -> None:
+        loaded = self.snap["loaded"]
+        state = "waiting for run…" if self.waiting else self.snap["state"]
+        t = Text()
+        t.append("model ", style="#94a3b8")
+        t.append(loaded or "—", style="bold #38bdf8")
+        if self.model != loaded:
+            t.append(f"  next {self.model}", style="#38bdf8 dim")
+        t.append("   thinking ", style="#94a3b8")
+        t.append("on" if self.think else "off", style="bold #fbbf24")
+        t.append("   server ", style="#94a3b8")
+        t.append(state, style="bold #fbbf24")
+        t.append("   ctx ", style="#94a3b8")
+        if self.n_ctx:
+            pct = 100 * self.ctx_used // self.n_ctx
+            color = "#34d399" if pct < 60 else "#fbbf24" if pct < 85 else "#f87171"
+            t.append(f"{_k(self.ctx_used)}/{_k(self.n_ctx)} {pct}%", style=f"bold {color}")
+            if pct >= 85:
+                t.append(" · /reset soon", style="bold #f87171")
+        else:
+            t.append(f"{_k(self.ctx_used)}/?", style="bold #94a3b8")
+        self.header_plain = t.plain
+        self.query_one("#header", Static).update(t)
+
+    def _status(self, msg: str = "") -> None:
+        self.query_one("#status", Static).update(Text(msg))
+
+    # ---- log helpers -------------------------------------------------------
+    async def _add(self, text: str, cls: str) -> None:
+        await self.query_one("#log").mount(Static(Text(text), classes=cls))
+
+    def _notice(self, msg: str) -> None:
+        self.notices.append(msg)
+        self.run_worker(self._add(msg, "notice"), exclusive=False)
+
+    # ---- input -------------------------------------------------------------
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        text = event.value.strip()
+        event.input.value = ""
+        if text.startswith("/"):
+            await self._command(text)
+        elif self.handoff_pending and not self.busy:
+            if text:
+                self._discard_handoff()
+                self._notice("handoff discarded")
+            else:
+                text = self._handoff_text
+            await self._send(text)
+        elif text:
+            await self._send(text)
+
+    async def _command(self, line: str) -> None:
+        cmd, _, arg = line.partition(" ")
+        arg = arg.strip()
+        if cmd == "/exit":
+            self.exit()
+        elif cmd == "/think":
+            self._set_think(arg == "on" if arg in ("on", "off") else not self.think)
+        elif cmd in ("/reset", "/model") and self.busy:
+            self._notice(f"{cmd} unavailable while a reply is in flight (ctrl-c cancels it)")
+        elif cmd == "/reset":
+            self.history = []
+            self.ctx_used = 0
+            self._stop_handoff()
+            self._discard_handoff()
+            self._notice("history cleared")
+        elif cmd == "/model":
+            names = list(load_registry()["models"])
+            if not arg:
+                self.action_pick_model()
+            elif arg in names:
+                self._set_model(arg)
+            else:
+                self._notice(f"unknown model {arg}; known: {', '.join(names)}")
+        else:
+            self._notice("commands: /model [name] /think [on|off] /reset /exit")
+
+    def _set_think(self, on: bool) -> None:
+        self.think = on
+        self._render_header()
+        self._notice(f"thinking {'on' if on else 'off'}")
+
+    def _set_model(self, name: str) -> None:
+        if name != self.model:
+            self._adopt(name, f"model: {name} (history cleared, thinking "
+                              f"{'on' if model_thinking(name) else 'off'}; loads on the next message, "
+                              "after any in-flight run finishes)")
+        self._render_header()
+
+    # ---- actions -----------------------------------------------------------
+    def action_toggle_think(self) -> None:
+        self._set_think(not self.think)
+
+    def action_pick_model(self) -> None:
+        if self.busy:
+            self._notice("model picker unavailable while a reply is in flight")
+            return
+        names = list(load_registry()["models"])
+        self.push_screen(ModelScreen(names, self.model),
+                         lambda name: self._set_model(name) if name else None)
+
+    def action_cancel(self) -> None:
+        if self.busy:
+            self.cancel_ev.set()
+            self._status("cancelling…")
+        else:
+            self.exit()
+
+    # ---- a turn ------------------------------------------------------------
+    async def _send(self, text: str) -> None:
+        if self.busy:
+            self._notice("a reply is in flight (ctrl-c cancels it)")
+            return
+        if self.handoff_pending:
+            self._start_handoff()
+            self.query_one("#prompt", Input).placeholder = PROMPT_PLACEHOLDER
+        self.busy, self.last_reply, self.last_thinking = True, "", ""
+        self._md = self._stream = self._think_box = self._think_text = None
+        self.cancel_ev = threading.Event()
+        await self._add(f"you  {text}", "user")
+        self._status("starting…")
+        self._turn(text, self.model, self.think, self.cancel_ev)
+
+    def _ui(self, fn, *args) -> None:
+        try:
+            self.call_from_thread(fn, *args)
+        except RuntimeError:  # app already shut down
+            pass
+
+    @work(thread=True, exclusive=True, group="turn")
+    def _turn(self, text: str, name: str, think: bool, cancel: threading.Event) -> None:
+        try:
+            res = chat_turn(name, self.history, text, think,
+                            on_delta=lambda kind, chunk: self._ui(self._on_delta, kind, chunk, think),
+                            on_wait=lambda loaded: self._ui(self._on_wait, loaded), cancel=cancel)
+            self._ui(self._turn_done, res, None)
+        except Cancelled:
+            self._ui(self._turn_done, None, "[cancelled]")
+        except Exception as e:  # Fail or anything unexpected: show it, never crash the app
+            self._ui(self._turn_done, None, f"ask-local: {e}")
+
+    async def _on_wait(self, loaded: str | None) -> None:
+        self.waiting = bool(loaded)
+        self._status(f"waiting for run… ({loaded} is busy; switching to {self.model} after it ends)"
+                     if loaded else "starting…")
+        self._render_header()
+
+    async def _on_delta(self, kind: str, chunk: str, think: bool) -> None:
+        log = self.query_one("#log")
+        if kind == "reasoning":
+            if not think:
+                return
+            if self._think_box is None:
+                self._think_text = Static("", classes="think")
+                self._think_box = Collapsible(self._think_text, title="thinking", collapsed=False)
+                await log.mount(self._think_box)
+            self.last_thinking += chunk
+            self._think_text.update(Text(self.last_thinking))
+            self._status("thinking…")
+            return
+        if self._md is None:
+            if self._think_box is not None:
+                self._think_box.collapsed = True
+            self._md = Markdown("", classes="model")
+            await log.mount(self._md)
+            self._stream = Markdown.get_stream(self._md)
+            self._status("replying…")
+        self.last_reply += chunk
+        await self._stream.write(chunk)
+
+    async def _turn_done(self, res, err: str | None) -> None:
+        if self._stream is not None:
+            await self._stream.stop()
+        if self._think_box is not None:
+            self._think_box.collapsed = True
+        if res is not None:
+            _, pin, pout, tps, finish = res
+            self.ctx_used = pin + pout
+            meta = f"{pout} tok · {tps:.1f} tok/s"
+            if finish == "length":
+                meta = f"{_truncation_note(self.model)}\n{meta}"
+            await self._add(meta, "meta")
+            if self.handoff_active and self.last_reply:
+                _atomic_write(_handoff_dir() / "last_reply.md", self.last_reply)
+        else:
+            self._notice(err or "failed")
+        self.busy = self.waiting = False
+        self._status("")
+        self._render_header()
+        self.query_one("#prompt").focus()
+
+
+def main(argv: list[str]) -> int:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))  # still writes the end record
+    if argv[:1] == ["--idle-watch"]:
+        idle_watch(int(argv[1]))
+        return 0
+    if argv[:1] == ["--stop"]:
+        print("stopped" if stop_server() else "not running")
+        return 0
+    if argv[:1] == ["--status"]:
+        pid = _server_pid()
+        state = "ready" if _healthy() else ("loading" if pid else "stopped")
+        print(f"{state} pid={pid or '-'} port={PORT} model={_loaded_model() or '-'} idle_stop={IDLE_S}s")
+        return 0
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if argv[:1] == ["--start"]:
+        try:
+            name = resolve_model(argv[1] if len(argv) > 1 else None)[0]
+            ensure_server(name, _say_waiting)
+            _touch_last_used()
+            print(f"ready model={name} port={PORT}")
+            return 0
+        except Fail as e:
+            print(f"ask-local: {e}", file=sys.stderr)
+            return e.code
+        except KeyboardInterrupt:
+            return 130
+    if argv[:1] == ["--last-reply"]:
+        return last_reply()
+    if argv[:1] == ["--to-chat"]:
+        src = argv[1] if len(argv) > 1 else "-"
+        try:
+            text = sys.stdin.read() if src == "-" else Path(src).expanduser().read_text()
+        except OSError as e:
+            print(f"ask-local: {e}", file=sys.stderr)
+            return 2
+        return to_chat(text)
+    if argv[:1] == ["--chat"]:
+        try:
+            return LocalChatApp().run() or 0
+        except Fail as e:
+            print(f"ask-local: {e}", file=sys.stderr)
+            return e.code
+    model, think = None, None
+    while argv[:1] in (["-m"], ["--model"], ["--think"]):
+        if argv[0] == "--think":
+            think, argv = True, argv[1:]
+            continue
+        if len(argv) < 2:
+            print("ask-local: -m needs a model name", file=sys.stderr)
+            return 2
+        model, argv = argv[1], argv[2:]
+    parts = [" ".join(argv).strip()]
+    # Agents' shells may leave stdin as an open pipe that never closes: with a prompt
+    # argument, only read stdin if something is already waiting on it.
+    if not sys.stdin.isatty() and (not parts[0] or select.select([sys.stdin], [], [], 0.5)[0]):
+        parts.append(sys.stdin.read().strip())
+    prompt = "\n\n".join(p for p in parts if p)
+    if not prompt:
+        print("ask-local: empty prompt", file=sys.stderr)
+        return 2
+    try:
+        print(ask(prompt, model, think))
+        return 0
+    except Fail as e:
+        print(f"ask-local: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

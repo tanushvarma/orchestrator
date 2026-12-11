@@ -1,0 +1,10 @@
+{
+  "default": "qwen35-9b",
+  "models": {
+    "qwen35-9b": {"path": "~/models/qwen3.5-9b-abliterated/Huihui-Qwen3.5-9B-abliterated.Q4_K_M.gguf",
+                  "args": "-ngl 999 -fa on -c 16384 -ctk q8_0 -ctv q8_0 --spec-type ngram-mod", "thinking": false, "max_tokens": 4096},
+    "qwen4-35b": {"path": "~/models/qwen4-35b-a3b-cloudroom/Qwen4-35B-A3B-Cloudroom-2bit.gguf",
+                  "args": "--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -ngl 999 -fa on -c 8192 -ctk q8_0 -ctv q8_0 --n-cpu-moe 10 -ub 512",
+                  "thinking": false, "max_tokens": 2048}
+  }
+}

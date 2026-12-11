@@ -1,0 +1,882 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+"""focus: tmux pomodoro. Stateless tick (ADR 0012): state is timestamps in state.json;
+`focus tick` (tmux status-right) derives the phase, fires due transitions once under a
+file lock, and prints the status."""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+DEFAULTS = dict(
+    focus_minutes=50, break_minutes=10, long_break_minutes=25, long_every=4,
+    snooze_minutes=5, alert_seconds=60, day_start_hour=4, cheat_seconds=60,
+    chill_window="chill", ignored_windows=["chill", "usage"], playlist="", vault="",
+    tick_seconds=5, token_refresh_seconds=60, intent_max=20,
+)
+EMERALD, AMBER, SKY, ROSE, DIM = "#34d399", "#fbbf24", "#38bdf8", "#fb7185", "#64748b"
+ACTIVE = ("focus", "alert", "snooze", "break")
+
+
+# --------------------------------------------------------------------------- pure helpers
+def day_of(t: float, cfg: dict) -> str:
+    return (datetime.fromtimestamp(t) - timedelta(hours=cfg["day_start_hour"])).date().isoformat()
+
+
+def hhmm(t: float) -> str:
+    return datetime.fromtimestamp(t).strftime("%H:%M")
+
+
+def fmt_clock(sec: float) -> str:
+    sec = max(0, int(math.ceil(sec)))
+    return f"{sec // 60}:{sec % 60:02d}"
+
+
+def fmt_tok(n: float) -> str:
+    n = float(n)
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1e4:
+        return f"{n / 1e3:.0f}k"
+    if n >= 1e3:
+        return f"{n / 1e3:.1f}k"
+    return f"{n:.0f}"
+
+
+def parse_intent(text: str) -> tuple[str, int | None]:
+    """'fix bug 25' -> ('fix bug', 25). A lone number is an intent, not minutes."""
+    parts = text.strip().rsplit(None, 1)
+    if len(parts) == 2 and parts[1].isdigit() and 1 <= int(parts[1]) <= 240:
+        return parts[0], int(parts[1])
+    return text.strip(), None
+
+
+def sty(color: str, text: str, extra: str = "") -> str:
+    return f"#[fg={color}{extra}]{text}#[default]"
+
+
+def tmux_escape(s: str) -> str:
+    return s.replace("#", "##")
+
+
+def menu_for(phase: str, snoozed: bool = False) -> list[tuple[str, str]]:
+    if phase in ("idle", "done"):
+        m = [("i", "start pomodoro (intent)")]
+    elif phase == "focus":
+        m = [("a", "abandon"), ("s", "status"), ("e", "edit intent")]
+    elif phase == "alert":
+        m = [("b", "break")] + ([] if snoozed else [("s", "+5 snooze")])
+    elif phase == "snooze":
+        m = [("b", "break now")]
+    else:
+        m = [("s", "skip break")]
+    return m + [("m", "pause/resume music"), ("n", "next track")]
+
+
+def completed_of(s: dict, day: str | None = None) -> list[dict]:
+    recs = list(s["log"]) + ([s["cur"]] if s.get("cur") else [])
+    return [r for r in recs if r["status"] == "completed" and (day is None or r["day"] == day)]
+
+
+def is_cheated(r: dict, cfg: dict) -> bool:
+    return r.get("verdict") == "cheated" or (r.get("verdict") is None and r.get("cheat", 0) > cfg["cheat_seconds"])
+
+
+def glyphs(s: dict, day: str, cfg: dict, pad: bool = False) -> str:
+    g = ["◐" if is_cheated(r, cfg) else "🍅" for r in completed_of(s, day)]
+    if pad:
+        n = len(g)
+        g += ["○"] * (math.ceil(n / cfg["long_every"]) * cfg["long_every"] - n)
+    return "".join(g)
+
+
+def day_streak(s: dict, today: str) -> int:
+    days = {r["day"] for r in completed_of(s)}
+    d = datetime.fromisoformat(today).date()
+    if today not in days:
+        d -= timedelta(days=1)
+    n = 0
+    while d.isoformat() in days:
+        n += 1
+        d -= timedelta(days=1)
+    return n
+
+
+def span_end(c: dict) -> float:
+    return c.get("snooze_end") or c["end"]
+
+
+def fmt_line(r: dict) -> str:
+    glyph = "✗" if r["status"] == "abandoned" else ("◐" if r.get("verdict") == "cheated" else "🍅")
+    head = f"- {hhmm(r['start'])}–{hhmm(r['stop'])} {glyph} {r['intent']}"
+    if r["status"] == "abandoned":
+        head += f" @{r['abandoned_at']}m"
+    parts = [head, f"{r['commits']} commit{'s' if r['commits'] != 1 else ''}", fmt_tok(r["tokens"])]
+    if r.get("cost") is not None:
+        parts.append(f"${r['cost']:.2f}")
+    if r["status"] == "abandoned":
+        if r.get("done"):
+            parts.append(f"done: {r['done']}")
+    else:
+        parts.append(r["verdict"])
+    return " · ".join(parts)
+
+
+# --------------------------------------------------------------------------- state store
+def fresh_state() -> dict:
+    return {"phase": "idle", "cur": None, "log": [], "music": "off", "last_intent": "",
+            "live": None, "live_spawn": 0, "pending": []}
+
+
+class Store:
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.path = self.dir / "state.json"
+        self.lockpath = self.dir / "state.lock"
+
+    @contextmanager
+    def lock(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with open(self.lockpath, "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def load(self) -> dict:
+        try:
+            s = json.loads(self.path.read_text())
+            if not isinstance(s, dict) or "phase" not in s:
+                raise ValueError
+        except FileNotFoundError:
+            return fresh_state()
+        except (OSError, ValueError):
+            try:
+                os.replace(self.path, self.path.with_suffix(".bad"))
+            except OSError:
+                pass
+            return fresh_state()
+        return {**fresh_state(), **s}
+
+    def save(self, s: dict) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(s))
+        os.replace(tmp, self.path)
+
+
+# --------------------------------------------------------------------------- engine
+class Focus:
+    """State machine. All mutators take the file lock, catch up due transitions first, then
+    act; side effects run (inside the lock) only after the new state is saved."""
+
+    def __init__(self, store: Store, adapter, cfg: dict, clock=time.time):
+        self.store, self.ad, self.cfg, self.clock = store, adapter, cfg, clock
+
+    @contextmanager
+    def _txn(self, advance=True):
+        with self.store.lock():
+            s, fx, now = self.store.load(), [], self.clock()
+            self._active = None
+            self._active_read = False
+            if advance:
+                self._retry_pending(s)
+                self._sample(s, now)
+                self._advance(s, now, fx)
+                self._sample(s, now)
+            yield s, fx, now
+            self.store.save(s)
+            for f in fx:
+                try:
+                    f()
+                except Exception:
+                    pass
+
+    # -- reads
+    def snapshot(self) -> dict:
+        return self.store.load()
+
+    def phase(self) -> str:
+        return self.store.load()["phase"]
+
+    def last_intent(self) -> str:
+        return self.store.load()["last_intent"]
+
+    # -- transitions
+    def _advance(self, s, now, fx):
+        c = s["cur"]
+        while c:
+            ph = s["phase"]
+            if ph == "focus" and now >= c["end"]:
+                c["status"] = "completed"
+                c["alert_until"] = c["end"] + self.cfg["alert_seconds"]
+                s["phase"] = "alert"
+                if now < c["alert_until"]:
+                    fx.append(lambda: self.ad.popup("alert"))
+            elif ph == "alert" and now >= c["alert_until"]:
+                self._begin_break(s, c, c["alert_until"], now, fx)
+            elif ph == "snooze" and now >= c["snooze_end"]:
+                self._begin_break(s, c, c["snooze_end"], now, fx)
+            elif ph == "break" and now >= c["break_end"]:
+                self._finish_break(s, c, now, fx)
+                break
+            else:
+                break
+
+    def _begin_break(self, s, c, t, now, fx):
+        n = len(completed_of(s, c["day"]))
+        long = n % self.cfg["long_every"] == 0
+        dur = self.cfg["long_break_minutes" if long else "break_minutes"] * 60
+        c.update(break_start=t, break_end=t + dur, long=long, cheat=0.0, last_sample=t)
+        s["phase"] = "break"
+        if now < c["break_end"]:
+            fx.append(self.ad.switch_to_chill)
+            fx.append(lambda: self.ad.popup("key"))
+
+    def _finalize(self, s, c, stop, now, fx):
+        c["stop"] = stop
+        c["cwds"] = sorted(set(c.get("cwds", [])) | set(self._try(lambda: self.ad.window_cwds(c.get("window")), [])))
+        c["commits"] = self._try(lambda: self.ad.commits(c["cwds"], c["start"], stop), 0)
+        tok = self._try(lambda: self.ad.tokens(c["start"], stop), (0, None))
+        c["tokens"], c["cost"] = tok
+        c["day_line"] = fmt_line(c)
+        self._log(s, c)
+        s["log"].append(c)
+        s["log"] = s["log"][-400:]
+        s["cur"], s["last_intent"], s["live"] = None, c["intent"], None
+        self._pause_music(s, fx)
+
+    def _log(self, s, c):
+        c["day_line"] = fmt_line(c)
+        try:
+            self.ad.obsidian_append(c["day"], c["day_line"])
+        except Exception:
+            s["pending"].append([c["day"], c["day_line"]])
+
+    def _retry_pending(self, s):
+        left = []
+        for day, line in s["pending"]:
+            try:
+                self.ad.obsidian_append(day, line)
+            except Exception:
+                left.append([day, line])
+        s["pending"] = left
+
+    @staticmethod
+    def _try(fn, default):
+        try:
+            return fn()
+        except Exception:
+            return default
+
+    def _finish_break(self, s, c, now, fx, skipped=False):
+        c["verdict"] = ("skipped" if skipped else
+                        "cheated" if c["cheat"] > self.cfg["cheat_seconds"] else "rested")
+        self._finalize(s, c, span_end(c), now, fx)
+        s["phase"] = "done"
+        if not skipped:
+            fx.append(lambda: self.ad.notify("Focus", "Break done. prefix+F to start the next pomodoro"))
+
+    def _pause_music(self, s, fx):
+        if s["music"] == "playing":
+            s["music"] = "paused"
+            fx.append(lambda: self.ad.music("pause"))
+
+    def _play_music(self, s, fx):
+        if s["music"] == "off":
+            uri = self.cfg["playlist"]
+            fx.append(lambda: self.ad.music("start", uri))
+        elif s["music"] == "paused":
+            fx.append(lambda: self.ad.music("play"))
+        s["music"] = "playing"
+
+    # -- cheat tracking: one sample per tick of the attached client's active window
+    def _active_window(self):
+        if not self._active_read:
+            self._active = self._try(self.ad.active_window, None)
+            self._active_read = True
+        return self._active
+
+    def _sample(self, s, now):
+        c = s["cur"]
+        if s["phase"] != "break" or not c:
+            return
+        t = min(now, c["break_end"])
+        gap = t - c["last_sample"]
+        if gap <= 0:
+            return
+        w = self._active_window()
+        c["cheating_now"] = bool(w) and w not in self.cfg["ignored_windows"]
+        if c["cheating_now"]:
+            c["cheat"] += min(gap, 2 * self.cfg["tick_seconds"])
+        c["last_sample"] = t
+
+    # -- live token readout (cached; refreshed by a background process)
+    def set_live_tokens(self, tokens, cost):
+        with self._txn(advance=False) as (s, fx, now):
+            s["live"] = {"tokens": tokens, "cost": cost, "at": now}
+
+    def refresh_tokens(self):
+        """Background job: compute outside the lock, store inside it."""
+        s = self.store.load()
+        c = s["cur"]
+        if not c:
+            return
+        tok = self.ad.tokens(c["start"], min(self.clock(), span_end(c)))
+        self.set_live_tokens(*tok)
+
+    def _live(self, s, now, fx):
+        live = s.get("live")
+        if now - (live["at"] if live else 0) >= self.cfg["token_refresh_seconds"] \
+                and now - s["live_spawn"] >= 2 * self.cfg["token_refresh_seconds"]:
+            s["live_spawn"] = now
+            fx.append(self.ad.spawn_token_refresh)
+
+    # -- public actions
+    def tick(self) -> str:
+        with self._txn() as (s, fx, now):
+            if s["phase"] in ("focus", "alert", "snooze"):
+                self._live(s, now, fx)
+            out = self._status(s, now)
+            return out + " " if out else out      # sits before status-right's '│'
+
+    def start(self, intent: str, mins: int | None = None) -> bool:
+        with self._txn() as (s, fx, now):
+            if s["phase"] not in ("idle", "done"):
+                return False
+            win, cwds = self._try(self.ad.window_context, (None, []))
+            dur = (mins or self.cfg["focus_minutes"]) * 60
+            s["cur"] = dict(id=now, intent=intent.strip() or "focus", start=now, dur=dur, end=now + dur,
+                            day=day_of(now, self.cfg), window=win, cwds=cwds, status="active",
+                            snoozed=False, cheat=0.0)
+            s["phase"], s["live"] = "focus", None
+            self._play_music(s, fx)
+            return True
+
+    def abandon(self, done: str | None = None) -> bool:
+        with self._txn() as (s, fx, now):
+            c = s["cur"]
+            if s["phase"] != "focus":
+                return False
+            c.update(status="abandoned", abandoned_at=int((now - c["start"]) // 60), done=done)
+            self._finalize(s, c, now, now, fx)
+            s["phase"] = "idle"
+            return True
+
+    def snooze(self) -> bool:
+        with self._txn() as (s, fx, now):
+            c = s["cur"]
+            if s["phase"] != "alert" or c["snoozed"]:
+                return False
+            c.update(snoozed=True, snooze_end=now + self.cfg["snooze_minutes"] * 60)
+            s["phase"] = "snooze"
+            return True
+
+    def take_break(self) -> bool:
+        with self._txn() as (s, fx, now):
+            if s["phase"] not in ("alert", "snooze"):
+                return False
+            self._begin_break(s, s["cur"], now, now, fx)
+            return True
+
+    def skip_break(self) -> bool:
+        with self._txn() as (s, fx, now):
+            if s["phase"] != "break":
+                return False
+            self._finish_break(s, s["cur"], now, fx, skipped=True)
+            return True
+
+    def dismiss(self) -> bool:
+        with self._txn() as (s, fx, now):
+            if s["phase"] != "done":
+                return False
+            s["phase"] = "idle"
+            return True
+
+    def edit_intent(self, text: str) -> bool:
+        with self._txn() as (s, fx, now):
+            if not s["cur"] or not text.strip():
+                return False
+            s["cur"]["intent"] = text.strip()
+            return True
+
+    def music_toggle(self):
+        with self._txn(advance=False) as (s, fx, now):
+            if s["music"] == "playing":
+                self._pause_music(s, fx)
+            else:
+                self._play_music(s, fx)
+
+    def music_next(self):
+        self._try(lambda: self.ad.music("next"), None)
+
+    # -- status text
+    def _status(self, s, now) -> str:
+        c, ph, cfg = s["cur"], s["phase"], self.cfg
+        if ph == "focus":
+            intent = c["intent"]
+            if len(intent) > cfg["intent_max"]:
+                intent = intent[:cfg["intent_max"] - 1] + "…"
+            txt = f"🍅 {fmt_clock(c['end'] - now)} · {tmux_escape(intent)}"
+            live = s.get("live")
+            if live:
+                txt += f" · {fmt_tok(live['tokens'])}"
+                if live["cost"] is not None:
+                    txt += f" · ${live['cost']:.2f}"
+            return sty(EMERALD, txt)
+        if ph == "alert":
+            return sty(AMBER, "🍅 0:00 · prefix+F: break or snooze")
+        if ph == "snooze":
+            return sty(AMBER, f"🍅 +{fmt_clock(c['snooze_end'] - now)} snooze")
+        if ph == "break":
+            left = fmt_clock(c["break_end"] - now)
+            if c.get("cheating_now"):
+                return sty(ROSE, f"☕ {left} · you're cheating")
+            return sty(SKY, f"☕ {left} · {glyphs(s, c['day'], cfg, pad=True)}")
+        if ph == "done":
+            return sty(AMBER, "☕ done · prefix+F", ",blink")
+        g = glyphs(s, day_of(now, cfg), cfg)
+        return sty(DIM, g) if g else ""
+
+
+# --------------------------------------------------------------------------- config / paths
+def state_dir(env=os.environ) -> Path:
+    return Path(env.get("FOCUS_STATE_DIR") or os.path.expanduser("~/.local/state/focus"))
+
+
+def load_config(env=os.environ) -> dict:
+    cfg = dict(DEFAULTS)
+    path = Path(env.get("FOCUS_CONFIG") or os.path.expanduser("~/.config/focus/config.toml"))
+    try:
+        import tomllib
+        cfg.update(tomllib.loads(path.read_text()))
+    except (OSError, ValueError):
+        pass
+    if env.get("FOCUS_VAULT"):
+        cfg["vault"] = env["FOCUS_VAULT"]
+    return cfg
+
+
+def resolve_vault(cfg: dict, home=None) -> Path | None:
+    if cfg.get("vault"):
+        return Path(os.path.expanduser(cfg["vault"]))
+    import glob
+    home = str(home or os.path.expanduser("~"))
+    hits = sorted(glob.glob(os.path.join(glob.escape(home), "Library/CloudStorage/GoogleDrive-*/My Drive/Obsidian (1)")))
+    return Path(hits[0]) if hits else None
+
+
+# --------------------------------------------------------------------------- Obsidian (append-only)
+def append_focus_line(vault, day: str, line: str) -> None:
+    path = Path(vault) / f"{day}.md"
+    if not Path(vault).is_dir():
+        raise OSError(f"vault not found: {vault}")
+    text = path.read_text() if path.exists() else ""
+    if any(l.rstrip("\n") == line for l in text.splitlines()):
+        return
+    ls = text.splitlines(keepends=True)
+    head = next((i for i, l in enumerate(ls) if l.strip() == "## Focus"), None)
+    if head is None:
+        pre = "" if not text else ("" if text.endswith("\n") else "\n") + "\n"
+        new = text + pre + f"## Focus\n{line}\n"
+    else:
+        end = next((i for i in range(head + 1, len(ls)) if re.match(r"#{1,2}\s", ls[i])), len(ls))
+        at = head + 1
+        for i in range(head + 1, end):
+            if ls[i].strip():
+                at = i + 1
+        if at > 0 and ls[at - 1] and not ls[at - 1].endswith("\n"):
+            ls[at - 1] += "\n"
+        ls.insert(at, line + "\n")
+        new = "".join(ls)
+    tmp = path.with_name(path.name + ".focus-tmp")
+    tmp.write_text(new)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- system adapter
+def _run(cmd, timeout=5):
+    import subprocess
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 127, ""
+
+
+def _popen(cmd):
+    import subprocess
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+class SysAdapter:
+    """tmux, spotify_player, osascript, git, agentboard, Obsidian. Every call is best-effort."""
+
+    def __init__(self, cfg, run=_run, popen=_popen, self_path=None, which=None):
+        import shutil
+        self.cfg, self.run, self.popen = cfg, run, popen
+        self.self_path = self_path or os.path.realpath(__file__)
+        self.which = which or shutil.which
+
+    def _client(self):
+        rc, out = self.run(["tmux", "list-clients", "-F",
+                            "#{client_activity}\t#{client_name}\t#{session_name}\t#{window_id}\t#{window_name}"])
+        best = None
+        for l in out.splitlines():
+            p = l.split("\t")
+            if len(p) >= 5 and p[0].isdigit() and (best is None or int(p[0]) > int(best[0])):
+                best = p
+        return best
+
+    def active_window(self):
+        c = self._client()
+        return c[4] if c else None
+
+    def window_cwds(self, wid):
+        if not wid:
+            return []
+        rc, out = self.run(["tmux", "list-panes", "-t", wid, "-F", "#{pane_current_path}"])
+        return sorted({l for l in out.splitlines() if l})
+
+    def window_context(self):
+        c = self._client()
+        return (c[3], self.window_cwds(c[3])) if c else (None, [])
+
+    def popup(self, kind):
+        c = self._client()
+        if not c:
+            return
+        sub = "popup alert" if kind == "alert" else "key"
+        self.popen(["tmux", "display-popup", "-c", c[1], "-E", "-w", "62", "-h", "12",
+                    f"{self.self_path} {sub}"])
+
+    def switch_to_chill(self):
+        c = self._client()
+        if c:
+            self.run(["tmux", "select-window", "-t", f"{c[2]}:{self.cfg['chill_window']}"])
+
+    def music(self, action, uri=None):
+        if not self.which("spotify_player"):
+            return
+        base = ["spotify_player", "playback"]
+        if action == "start":
+            pid = re.split(r"[:/]", (uri or "").split("?")[0].rstrip("/"))[-1]
+            if pid:
+                self.run(base + ["start", "context", "--id", pid, "playlist"])
+        elif action in ("play", "pause", "next"):
+            self.run(base + [action])
+
+    def notify(self, title, msg):
+        esc = lambda x: x.replace("\\", "\\\\").replace('"', '\\"')
+        self.run(["osascript", "-e", f'display notification "{esc(msg)}" with title "{esc(title)}"'])
+
+    def commits(self, cwds, start, end):
+        tops, hashes = set(), set()
+        for d in cwds:
+            rc, out = self.run(["git", "-C", d, "rev-parse", "--show-toplevel"])
+            if rc == 0 and out.strip():
+                tops.add(out.strip())
+        for top in tops:
+            cmd = ["git", "-C", top, "log", "--all", f"--since={int(start)} +0000",
+                   f"--until={int(end)} +0000", "--format=%H"]
+            rc, email = self.run(["git", "-C", top, "config", "user.email"])
+            if rc == 0 and email.strip():
+                cmd.append(f"--author={email.strip()}")
+            rc, out = self.run(cmd)
+            hashes.update(out.split())
+        return len(hashes)
+
+    def tokens(self, start, end):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentboard")
+        loader = SourceFileLoader("agentboard_mod", p)
+        spec = importlib.util.spec_from_file_location("agentboard_mod", p, loader=loader)
+        ab = importlib.util.module_from_spec(spec)
+        sys.modules["agentboard_mod"] = ab        # dataclasses needs the module registered
+        loader.exec_module(ab)
+        home, env = os.path.expanduser("~"), os.environ.get
+        prices = ab.Prices()
+        prices.load_cache()
+        board = ab.Board(env("AGENTBOARD_CLAUDE_ROOT", f"{home}/.claude/projects"),
+                         env("AGENTBOARD_CODEX_ROOT", f"{home}/.codex/sessions"),
+                         env("AGENTBOARD_LEDGER", f"{home}/Workspace/orchestrator/state/ledger.json"),
+                         prices, hours=max((end - start) / 3600, 0.01), home=home,
+                         agy_root=env("AGENTBOARD_AGY_ROOT", f"{home}/.gemini/antigravity-cli"))
+        snap = board.refresh(now=end)
+        return snap.total_tokens, snap.total_cost   # agy has tokens but no $ (agentboard rule)
+
+    def spawn_token_refresh(self):
+        self.popen([self.self_path, "tokens-refresh"])
+
+    def obsidian_append(self, day, line):
+        v = resolve_vault(self.cfg)
+        if v is None:
+            raise OSError("no vault configured or found")
+        append_focus_line(v, day, line)
+
+
+# --------------------------------------------------------------------------- chill: bonsai + recap
+def bonsai_plan(done: int, cheated: int, day: str, installed: bool):
+    """Tree for the Focus Day: fixed seed per day, one growth stage per Completed pomodoro,
+    each cheated (◐) pomodoro adds withered leaves. cbonsai has no per-branch control, so
+    'withered' is approximated with dead-leaf characters."""
+    if not installed:
+        return "text", fallback_tree(done, cheated)
+    leaves = ["&"] * 4 + ["."] * cheated
+    args = ["cbonsai", "-p", "-s", day.replace("-", ""), "-L", str(min(4 + 7 * done, 40)),
+            "-M", str(min(2 + done, 8)), "-c", ",".join(leaves)]
+    return "cbonsai", args
+
+
+def fallback_tree(done: int, cheated: int) -> str:
+    if done == 0:
+        art = "      \n   ,  \n  \\|/ \n __|__\n  sapling"
+    elif done < 3:
+        art = "   &&   \n  &&&&  \n   ||   \n   ||   \n __||__ \n young tree"
+    else:
+        art = "  &&&&&&  \n &&&&&&&& \n  &&&&&&  \n    ||    \n    ||    \n ___||___ \n full tree"
+    if cheated:
+        art += f" ({cheated} withered)"
+    return art
+
+
+def day_records(s: dict, day: str) -> list[dict]:
+    recs = list(s["log"]) + ([s["cur"]] if s.get("cur") else [])
+    return [r for r in recs if r["day"] == day]
+
+
+def render_recap(s: dict, cfg: dict, now: float) -> str:
+    day, ph, c = day_of(now, cfg), s["phase"], s.get("cur")
+    recs = [r for r in day_records(s, day) if r is not c]
+    done = completed_of(s, day)
+    out = [f"Focus Day {day}"]
+    intent = c["intent"] if c else (s.get("last_intent") or "-")
+    state = {"focus": f"focus, {fmt_clock(c['end'] - now)} left" if c else "", "alert": "time is up",
+             "snooze": "snoozed", "break": "break", "done": "break done", "idle": "idle"}[ph]
+    out.append(f"Intent   {intent}  ({state})")
+    out.append(f"Today    {glyphs(s, day, cfg, pad=True) or '-'}  "
+               f"{len(done)} done · {sum(1 for r in recs if r['status'] == 'abandoned')} abandoned")
+    commits = sum(r.get("commits", 0) for r in recs)
+    tokens = sum(r.get("tokens", 0) for r in recs)
+    costs = [r["cost"] for r in recs if r.get("cost") is not None]
+    out.append(f"Work     {commits} commit{'s' if commits != 1 else ''} · {fmt_tok(tokens)}"
+               + (f" · ${sum(costs):.2f}" if costs else ""))
+    n = day_streak(s, day)
+    out.append(f"Streak   {n} day{'s' if n != 1 else ''}")
+    if ph == "focus":
+        long = (len(done) + 1) % cfg["long_every"] == 0
+        nxt = f"{'long ' if long else ''}break at {hhmm(c['end'])}"
+    elif ph in ("alert", "snooze"):
+        nxt = "break (or snooze) via prefix+F"
+    elif ph == "break":
+        nxt = f"break ends {hhmm(c['break_end'])}, then prefix+F for pomodoro {len(done) + 1}"
+    elif not done and not recs:
+        nxt = "no pomodoros yet · prefix+F to start"
+    else:
+        nxt = f"prefix+F to start pomodoro {len(done) + 1}"
+    out.append(f"Next     {nxt}")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- popup UI
+def _plain(s: str) -> str:
+    return re.sub(r"#\[[^\]]*\]", "", s)
+
+
+def key_flow(f: Focus, io) -> None:
+    """Context menu behind prefix+F."""
+    status = _plain(f.tick())
+    s = f.snapshot()
+    ph, c = s["phase"], s["cur"]
+    menu = menu_for(ph, snoozed=bool(c and c["snoozed"]))
+    io.show((status or "focus: idle") + "\n" + "   ".join(f"[{k}] {l}" for k, l in menu))
+    k = io.key()
+    if k not in {m[0] for m in menu}:
+        return
+    if k == "m":
+        f.music_toggle()
+    elif k == "n":
+        f.music_next()
+    elif ph in ("idle", "done") and k == "i":
+        text = io.line("intent [mins]: ", s["last_intent"] if ph == "done" else "")
+        if not text.strip():
+            f.dismiss()
+            return
+        intent, mins = parse_intent(text)
+        f.start(intent, mins)
+    elif ph == "focus" and k == "a":
+        io.show("done? [y]es [p]artial [n]o (any other key skips)")
+        f.abandon({"y": "y", "p": "partial", "n": "n"}.get(io.key()))
+    elif ph == "focus" and k == "s":
+        io.show(status)
+        io.key()
+    elif ph == "focus" and k == "e":
+        f.edit_intent(io.line("intent: ", c["intent"]))
+    elif ph in ("alert", "snooze") and k == "b":
+        f.take_break()
+    elif ph == "alert" and k == "s":
+        f.snooze()
+    elif ph == "break" and k == "s":
+        f.skip_break()
+
+
+def alert_flow(f: Focus, io) -> None:
+    """Popup at zero: [b]reak / [s]nooze; no answer lets the tick auto-break."""
+    f.tick()
+    s = f.snapshot()
+    if s["phase"] != "alert":
+        return
+    c = s["cur"]
+    left = max(1, int(c["alert_until"] - f.clock()))
+    io.show("🍅 Time is up!   [b] break   " + ("" if c["snoozed"] else "[s] +5 snooze   ")
+            + f"(auto-break in {left}s)")
+    k = io.key(timeout=left)
+    if k == "b":
+        f.take_break()
+    elif k == "s":
+        f.snooze()
+
+
+class TtyIo:
+    def show(self, text):
+        print(text, flush=True)
+
+    def key(self, timeout=None) -> str:
+        import select
+        import sys
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            if not select.select([sys.stdin], [], [], timeout)[0]:
+                return ""
+            ch = sys.stdin.read(1)
+            return "" if ch in ("\x1b", "\x03") else ch
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+    def line(self, prompt, prefill="") -> str:
+        try:
+            import readline
+            readline.set_startup_hook(lambda: readline.insert_text(prefill))
+        except ImportError:
+            pass
+        try:
+            return input(prompt)
+        except (EOFError, KeyboardInterrupt):
+            return ""
+
+
+def _loop(render, once: bool, every: float = 5.0):
+    import sys
+    last = None
+    try:
+        while True:
+            cur = render()
+            if cur != last:
+                if not once:
+                    sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.write(cur + "\n")
+                sys.stdout.flush()
+                last = cur
+            if once:
+                return
+            time.sleep(every)
+    except KeyboardInterrupt:
+        pass
+
+
+def bonsai_text(f: Focus, now: float | None = None) -> tuple[str, str | list]:
+    import shutil
+    s, now = f.snapshot(), now or f.clock()
+    day = day_of(now, f.cfg)
+    done = completed_of(s, day)
+    return bonsai_plan(len(done), sum(1 for r in done if is_cheated(r, f.cfg)), day,
+                       installed=bool(shutil.which("cbonsai")))
+
+
+def cmd_bonsai(f: Focus, once: bool):
+    import subprocess
+    import sys
+    last = None
+    try:
+        while True:
+            kind, payload = bonsai_text(f)
+            if payload != last:
+                if not once:
+                    sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
+                if kind == "cbonsai":
+                    subprocess.run(payload)
+                else:
+                    print(payload, flush=True)
+                last = payload
+            if once:
+                return
+            time.sleep(5)
+    except KeyboardInterrupt:
+        pass
+
+
+# --------------------------------------------------------------------------- CLI
+def build(env=os.environ) -> Focus:
+    cfg = load_config(env)
+    return Focus(Store(state_dir(env)), SysAdapter(cfg), cfg)
+
+
+def main(argv=None) -> int:
+    a = list(sys.argv[1:] if argv is None else argv)
+    cmd, rest = (a[0] if a else "tick"), a[1:]
+    f = build()
+    if cmd in ("tick", "status"):
+        print(f.tick(), end="")
+    elif cmd == "start":
+        intent, mins = parse_intent(" ".join(rest))
+        return 0 if f.start(intent, mins) else 1
+    elif cmd == "abandon":
+        return 0 if f.abandon(rest[0] if rest else None) else 1
+    elif cmd == "act":
+        acts = {"break": f.take_break, "snooze": f.snooze, "skip": f.skip_break, "dismiss": f.dismiss}
+        if rest and rest[0] == "music":
+            f.music_toggle()
+        elif rest and rest[0] == "next":
+            f.music_next()
+        elif rest and rest[0] in acts:
+            return 0 if acts[rest[0]]() else 1
+        else:
+            return 2
+    elif cmd == "edit-intent":
+        return 0 if f.edit_intent(" ".join(rest)) else 1
+    elif cmd == "key":
+        key_flow(f, TtyIo())
+    elif cmd == "popup" and rest[:1] == ["alert"]:
+        alert_flow(f, TtyIo())
+    elif cmd == "bonsai":
+        cmd_bonsai(f, "--once" in rest)
+    elif cmd == "recap":
+        _loop(lambda: render_recap(f.snapshot(), f.cfg, f.clock()), "--once" in rest)
+    elif cmd == "tokens-refresh":
+        f.refresh_tokens()
+    else:
+        print(f"focus: unknown command {cmd}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
