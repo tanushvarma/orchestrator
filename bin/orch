@@ -1407,30 +1407,54 @@ def cmd_merge(args: argparse.Namespace) -> None:
     if st:
         sys.exit(f"Worktree has uncommitted changes:\n{st}")
 
-    if args.pr:
-        run(["git", "push", "-u", "origin", branch], cwd=wt)
-        title = args.title or f"{branch.replace('orch/', '')}"
+    if run(["git", "remote", "get-url", "origin"], cwd=repo_path, check=False).returncode != 0:
+        sys.exit("PR-only merges need a GitHub 'origin' remote on this repo.")
+    run(["git", "push", "-u", "origin", branch], cwd=wt)
+    # Reuse an open PR (e.g. one left by `orch merge --open`), else create one.
+    pr_url = run(
+        ["gh", "pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", "url", "--jq", ".[0].url"],
+        cwd=wt,
+        check=False,
+    ).stdout.strip()
+    if not pr_url:
+        title = args.title or branch.replace("orch/", "")
         body = args.body or (f"Closes #{task['issue']}" if task.get("issue") else "Automated worker branch.")
-        pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body], cwd=wt)
-        print(pr.stdout.strip())
+        pr_url = run(
+            ["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body],
+            cwd=wt,
+        ).stdout.strip()
+    print(pr_url)
+    task["pr_url"] = pr_url
+
+    if args.open:
         task["status"] = "pr_open"
         task["updated_at"] = now_iso()
         save_ledger(ledger)
         _close_worker_tmux_window(args.task_id)
         return
 
-    run(["git", "checkout", base], cwd=repo_path)
-    run(["git", "merge", "--no-ff", branch, "-m", f"Merge {branch}"], cwd=repo_path)
-    if not args.no_push:
-        run(["git", "push", "origin", base], cwd=repo_path)
-    run(["git", "worktree", "remove", str(wt)], cwd=repo_path, check=False)
-    run(["git", "branch", "-d", branch], cwd=repo_path, check=False)
+    # Merge commit, matching the old local `--no-ff` history shape.
+    run(["gh", "pr", "merge", pr_url, "--merge"], cwd=wt)
+    # The PR is merged at this point; cleanup failures are reported, not fatal.
+    leftovers = []
+    if run(["git", "push", "origin", "--delete", branch], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"remote branch origin/{branch}")
+    if run(["git", "worktree", "remove", str(wt)], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"worktree {wt}")
+    if run(["git", "branch", "-D", branch], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"local branch {branch}")
+    run(["git", "fetch", "origin", base], cwd=repo_path, check=False)
     _close_worker_tmux_window(args.task_id)
 
     task["status"] = "merged"
     task["updated_at"] = now_iso()
     save_ledger(ledger)
-    print(f"Merged {branch} into {base} and cleaned up worktree.")
+    if leftovers:
+        task["cleanup_leftovers"] = leftovers
+        save_ledger(ledger)
+        print(f"Merged {pr_url} into {base}. Cleanup incomplete, remove manually or run `orch cleanup {args.task_id}`: " + ", ".join(leftovers))
+    else:
+        print(f"Merged {pr_url} into {base} and cleaned up worktree.")
 
 
 def cmd_cleanup(args: argparse.Namespace) -> None:
@@ -1512,12 +1536,11 @@ def main() -> None:
     s_rev.add_argument("--extra", help="Additional review instructions or @path/to/instructions.md")
     s_rev.set_defaults(func=cmd_review)
 
-    s_merge = sub.add_parser("merge", help="Merge approved task branch or open PR")
+    s_merge = sub.add_parser("merge", help="Open a PR for the approved task branch and merge it")
     s_merge.add_argument("task_id")
-    s_merge.add_argument("--pr", action="store_true", help="Push and open GitHub PR instead of merging locally")
-    s_merge.add_argument("--no-push", action="store_true", help="Merge locally without pushing")
-    s_merge.add_argument("--title", help="PR title (with --pr)")
-    s_merge.add_argument("--body", help="PR body (with --pr)")
+    s_merge.add_argument("--open", action="store_true", help="Open the PR but leave it unmerged (e.g. for CodeRabbit)")
+    s_merge.add_argument("--title", help="PR title")
+    s_merge.add_argument("--body", help="PR body")
     s_merge.set_defaults(func=cmd_merge)
 
     s_clean = sub.add_parser("cleanup", help="Remove worktree and branch for an abandoned task")

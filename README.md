@@ -23,7 +23,7 @@ A local-first control hub for running several AI coding agents (Claude Code, Gem
   - `codex`: `orch review` (read-only reviewer) and usage in `agentboard`.
   - `cursor-agent` (Cursor CLI): optional second reviewer for `orch review`.
   - `agy` (Antigravity): orchestrator role and its usage in `agentboard`.
-  - `gh`: opening PRs from `orch merge`.
+  - `gh`: opening and merging PRs from `orch merge` (every change lands via a PR).
 - `ask-local` additionally needs `llama-server` (llama.cpp) and local GGUF models.
 - `bin/focus` needs `osascript` and `spotify_player`, so it is macOS-only as written. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to the directory for daily notes.
 
