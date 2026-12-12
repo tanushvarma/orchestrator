@@ -50,7 +50,27 @@ def test_build_bg_cmd_shape():
     assert cmd[0] == "claude"
     assert "--bg" in cmd
     assert cmd[cmd.index("--name") + 1] == "casmi · t"
-    assert cmd[-1] == "do the thing"
+    assert cmd[-2:] == ["--", "do the thing"]
+
+
+def test_build_bg_cmd_dash_prompt_follows_separator():
+    cmd = orch.build_bg_cmd("claude", "n", "-x looks like a flag")
+    assert cmd[-2] == "--" and cmd[-1] == "-x looks like a flag"
+
+
+def test_title_runner_puts_prompt_last_after_separator(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **k):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout="t\n", stderr="")
+
+    monkeypatch.setattr(orch.subprocess, "run", fake_run)
+    orch._run_title_model("claude", "-x looks like a flag")
+    cmd = seen["cmd"]
+    assert cmd[-2] == "--"
+    assert cmd[-1] == orch.BG_TITLE_INSTRUCTION + "-x looks like a flag"
+    assert cmd.index("--mcp-config") < cmd.index("--")
 
 
 def test_generate_title_uses_runner_output():
@@ -122,4 +142,4 @@ def test_launch_uses_repo_cwd_and_exit_code(tmp_path, monkeypatch):
         orch.cmd_bg(_bg_args(tmp_path, monkeypatch, name="t", dry_run=False))
     assert exc.value.code == 3
     assert seen["cwd"] == str(tmp_path.resolve())
-    assert seen["cmd"][-1] == "investigate flaky login test" and "--bg" in seen["cmd"]
+    assert seen["cmd"][-2:] == ["--", "investigate flaky login test"] and "--bg" in seen["cmd"]

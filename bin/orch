@@ -1515,20 +1515,21 @@ def session_name(repo: str, title: str) -> str:
 
 
 def build_bg_cmd(claude_bin: str, name: str, prompt: str) -> list[str]:
-    return [claude_bin, "--bg", "--name", name, prompt]
+    return [claude_bin, "--bg", "--name", name, "--", prompt]
 
 
 def _run_title_model(claude_bin: str, prompt: str) -> str:
-    # Lean Haiku call: no tools, no MCP, no slash commands. The prompt goes before
-    # --mcp-config so it isn't parsed as that option's value.
+    # Lean Haiku call: no tools, no MCP, no slash commands. The prompt goes last,
+    # after "--", so it is never parsed as an option or as --mcp-config's value.
     res = subprocess.run(
         [
-            claude_bin, "-p", BG_TITLE_INSTRUCTION + prompt,
+            claude_bin, "-p",
             "--model", "haiku",
             "--tools", "",
             "--disable-slash-commands",
             "--strict-mcp-config",
             "--mcp-config", '{"mcpServers":{}}',
+            "--", BG_TITLE_INSTRUCTION + prompt,
         ],
         text=True,
         capture_output=True,
