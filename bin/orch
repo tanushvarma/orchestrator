@@ -1412,7 +1412,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     run(["git", "push", "-u", "origin", branch], cwd=wt)
     # Reuse an open PR (e.g. one left by `orch merge --open`), else create one.
     pr_url = run(
-        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "url", "--jq", ".[0].url"],
+        ["gh", "pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", "url", "--jq", ".[0].url"],
         cwd=wt,
         check=False,
     ).stdout.strip()
@@ -1435,16 +1435,26 @@ def cmd_merge(args: argparse.Namespace) -> None:
 
     # Merge commit, matching the old local `--no-ff` history shape.
     run(["gh", "pr", "merge", pr_url, "--merge"], cwd=wt)
-    run(["git", "push", "origin", "--delete", branch], cwd=repo_path, check=False)
-    run(["git", "worktree", "remove", str(wt)], cwd=repo_path, check=False)
-    run(["git", "branch", "-D", branch], cwd=repo_path, check=False)
+    # The PR is merged at this point; cleanup failures are reported, not fatal.
+    leftovers = []
+    if run(["git", "push", "origin", "--delete", branch], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"remote branch origin/{branch}")
+    if run(["git", "worktree", "remove", str(wt)], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"worktree {wt}")
+    if run(["git", "branch", "-D", branch], cwd=repo_path, check=False).returncode != 0:
+        leftovers.append(f"local branch {branch}")
     run(["git", "fetch", "origin", base], cwd=repo_path, check=False)
     _close_worker_tmux_window(args.task_id)
 
     task["status"] = "merged"
     task["updated_at"] = now_iso()
     save_ledger(ledger)
-    print(f"Merged {pr_url} into {base} and cleaned up worktree.")
+    if leftovers:
+        task["cleanup_leftovers"] = leftovers
+        save_ledger(ledger)
+        print(f"Merged {pr_url} into {base}. Cleanup incomplete, remove manually or run `orch cleanup {args.task_id}`: " + ", ".join(leftovers))
+    else:
+        print(f"Merged {pr_url} into {base} and cleaned up worktree.")
 
 
 def cmd_cleanup(args: argparse.Namespace) -> None:
