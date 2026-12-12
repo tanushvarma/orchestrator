@@ -6,7 +6,7 @@ A local-first control hub for running several AI coding agents (Claude Code, Gem
 
 | Command | What it does |
 | --- | --- |
-| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex and/or Cursor, tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. |
+| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex and/or Cursor, tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
 | `bin/orch-hud` | Textual TUI dashboard of live workers, subagents, reviewers and local-model runs. |
 | `bin/agentboard` | Live terminal dashboard of token usage and plan limits per agent (Claude Code, Codex, agy, local model). |
 | `bin/ask-local` | Runs a prompt, or a full-screen chat, on a local llama.cpp model from `local-models.json`, so agents and scripts can delegate low-stakes text tasks offline. |
