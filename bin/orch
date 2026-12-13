@@ -270,53 +270,6 @@ def parse_claude_json(stdout: str) -> dict:
         return {"result": stdout, "is_error": False}
 
 
-def _find_moshi_hook() -> str | None:
-    found = shutil.which("moshi-hook")
-    if found:
-        return found
-    candidate = Path.home() / ".local" / "bin" / "moshi-hook"
-    if candidate.is_file() and os.access(candidate, os.X_OK):
-        return str(candidate)
-    return None
-
-
-def _moshi_job_start(repo: str, title: str) -> str | None:
-    moshi_bin = _find_moshi_hook()
-    if not moshi_bin:
-        return None
-    try:
-        proc = subprocess.run(
-            [moshi_bin, "job", "start", "--source", "orch", "--label", repo or "orch", title],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0:
-            job_id = proc.stdout.strip()
-            return job_id or None
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
-
-
-def _moshi_job_end(job_id: str | None, is_error: bool, message: str) -> None:
-    if not job_id:
-        return
-    moshi_bin = _find_moshi_hook()
-    if not moshi_bin:
-        return
-    cmd = [moshi_bin, "job", "end", job_id]
-    if is_error:
-        cmd.append("--error")
-    if message:
-        cmd.extend(["--message", message])
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
 def _ensure_worker_tmux_window(task_id: str, live_log: Path) -> None:
     """Ensure the worker's live log file exists for `orch hud` to tail (no per-worker tmux windows)."""
     try:
@@ -434,7 +387,6 @@ def run_claude_worker(
     live_log = LOGS_DIR / f"{task_id}.live.log"
 
     _ensure_worker_tmux_window(task_id, live_log)
-    job_id = _moshi_job_start(repo, f"{task_id} (turn {turn})")
 
     cfg_eff = cfg if cfg is not None else {"context_window_tokens": ctx_window}
     active_model: str | None = model
@@ -446,7 +398,6 @@ def run_claude_worker(
     result_payload: dict | None = None
     last_session_id: str | None = None
     returncode = 1
-    job_ended = False
 
     def _emit_live(tokens_val: int) -> None:
         if on_live_update is None:
@@ -461,153 +412,142 @@ def run_claude_worker(
             }
         )
 
-    try:
-        with (
-            log_path.open("w", encoding="utf-8") as raw_f,
-            live_log.open("a", buffering=1, encoding="utf-8") as live_f,
-        ):
-            live_f.write(f"\n=== {task_id} | turn {turn} | {repo} ===\n")
-            live_f.flush()
+    with (
+        log_path.open("w", encoding="utf-8") as raw_f,
+        live_log.open("a", buffering=1, encoding="utf-8") as live_f,
+    ):
+        live_f.write(f"\n=== {task_id} | turn {turn} | {repo} ===\n")
+        live_f.flush()
 
-            worker_env = os.environ.copy()
-            worker_env.pop("TMUX", None)
-            worker_env["ORCH_WORKER"] = "1"
+        worker_env = os.environ.copy()
+        worker_env.pop("TMUX", None)
+        worker_env["ORCH_WORKER"] = "1"
 
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(worktree),
-                env=worker_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            try:
-                for line in proc.stdout:
-                    raw_lines.append(line)
-                    raw_f.write(line)
-                    raw_f.flush()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(worktree),
+            env=worker_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                raw_lines.append(line)
+                raw_f.write(line)
+                raw_f.flush()
 
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        obj = json.loads(stripped)
-                    except json.JSONDecodeError:
-                        live_f.write(stripped + "\n")
-                        live_f.flush()
-                        continue
-
-                    if isinstance(obj, dict):
-                        if obj.get("session_id"):
-                            last_session_id = str(obj["session_id"])
-
-                        ev_type = obj.get("type")
-                        if ev_type == "system" and obj.get("subtype") == "init":
-                            init_model = obj.get("model")
-                            if init_model:
-                                active_model = str(init_model)
-                                current_ctx_window = resolve_context_window(active_model, cfg_eff)
-                                _emit_live(last_live_tokens)
-                        elif ev_type == "assistant":
-                            asst_tokens, asst_model = extract_assistant_context_tokens(obj)
-                            model_changed = False
-                            if asst_model and asst_model != active_model:
-                                active_model = asst_model
-                                current_ctx_window = resolve_context_window(active_model, cfg_eff)
-                                model_changed = True
-                            if asst_tokens > 0:
-                                last_live_tokens = asst_tokens
-                                _emit_live(last_live_tokens)
-                                pct_live = (
-                                    (last_live_tokens / current_ctx_window * 100.0)
-                                    if current_ctx_window
-                                    else 0.0
-                                )
-                                if context_over_budget(last_live_tokens, context_budget_tokens):
-                                    for formatted in _format_stream_event(obj):
-                                        live_f.write(formatted + "\n")
-                                    live_f.write(
-                                        f"[guard] context {last_live_tokens:,} tokens "
-                                        f">= budget {context_budget_tokens:,} "
-                                        f"({last_live_tokens / context_budget_tokens * 100.0:.1f}% of budget, "
-                                        f"{pct_live:.1f}% of {current_ctx_window:,} window) — hard-stopping worker\n"
-                                    )
-                                    live_f.flush()
-                                    try:
-                                        proc.terminate()
-                                        try:
-                                            proc.wait(timeout=5)
-                                        except subprocess.TimeoutExpired:
-                                            proc.kill()
-                                            proc.wait()
-                                    except OSError:
-                                        pass
-                                    stopped_by_guard = True
-                                    break
-                            elif model_changed:
-                                _emit_live(last_live_tokens)
-                        elif ev_type == "result":
-                            result_payload = obj
-
-                        for formatted in _format_stream_event(obj):
-                            live_f.write(formatted + "\n")
-                            live_f.flush()
-                    else:
-                        live_f.write(stripped + "\n")
-                        live_f.flush()
-            finally:
+                stripped = line.strip()
+                if not stripped:
+                    continue
                 try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    live_f.write(stripped + "\n")
+                    live_f.flush()
+                    continue
 
-            returncode = proc.returncode if stopped_by_guard and proc.returncode is not None else proc.wait()
+                if isinstance(obj, dict):
+                    if obj.get("session_id"):
+                        last_session_id = str(obj["session_id"])
 
-        payload = dict(result_payload) if result_payload is not None else parse_claude_json("".join(raw_lines))
-        if last_session_id and not payload.get("session_id"):
-            payload["session_id"] = last_session_id
+                    ev_type = obj.get("type")
+                    if ev_type == "system" and obj.get("subtype") == "init":
+                        init_model = obj.get("model")
+                        if init_model:
+                            active_model = str(init_model)
+                            current_ctx_window = resolve_context_window(active_model, cfg_eff)
+                            _emit_live(last_live_tokens)
+                    elif ev_type == "assistant":
+                        asst_tokens, asst_model = extract_assistant_context_tokens(obj)
+                        model_changed = False
+                        if asst_model and asst_model != active_model:
+                            active_model = asst_model
+                            current_ctx_window = resolve_context_window(active_model, cfg_eff)
+                            model_changed = True
+                        if asst_tokens > 0:
+                            last_live_tokens = asst_tokens
+                            _emit_live(last_live_tokens)
+                            pct_live = (
+                                (last_live_tokens / current_ctx_window * 100.0)
+                                if current_ctx_window
+                                else 0.0
+                            )
+                            if context_over_budget(last_live_tokens, context_budget_tokens):
+                                for formatted in _format_stream_event(obj):
+                                    live_f.write(formatted + "\n")
+                                live_f.write(
+                                    f"[guard] context {last_live_tokens:,} tokens "
+                                    f">= budget {context_budget_tokens:,} "
+                                    f"({last_live_tokens / context_budget_tokens * 100.0:.1f}% of budget, "
+                                    f"{pct_live:.1f}% of {current_ctx_window:,} window) — hard-stopping worker\n"
+                                )
+                                live_f.flush()
+                                try:
+                                    proc.terminate()
+                                    try:
+                                        proc.wait(timeout=5)
+                                    except subprocess.TimeoutExpired:
+                                        proc.kill()
+                                        proc.wait()
+                                except OSError:
+                                    pass
+                                stopped_by_guard = True
+                                break
+                        elif model_changed:
+                            _emit_live(last_live_tokens)
+                    elif ev_type == "result":
+                        result_payload = obj
 
-        observed_windows = record_observed_model_windows(payload)
-        if active_model and active_model in observed_windows:
-            current_ctx_window = resolve_context_window(
-                active_model, cfg_eff, observed_window=observed_windows[active_model]
+                    for formatted in _format_stream_event(obj):
+                        live_f.write(formatted + "\n")
+                        live_f.flush()
+                else:
+                    live_f.write(stripped + "\n")
+                    live_f.flush()
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+        returncode = proc.returncode if stopped_by_guard and proc.returncode is not None else proc.wait()
+
+    payload = dict(result_payload) if result_payload is not None else parse_claude_json("".join(raw_lines))
+    if last_session_id and not payload.get("session_id"):
+        payload["session_id"] = last_session_id
+
+    observed_windows = record_observed_model_windows(payload)
+    if active_model and active_model in observed_windows:
+        current_ctx_window = resolve_context_window(
+            active_model, cfg_eff, observed_window=observed_windows[active_model]
+        )
+    elif observed_windows and not active_model:
+        first_m, first_w = next(iter(observed_windows.items()))
+        active_model = first_m
+        current_ctx_window = resolve_context_window(active_model, cfg_eff, observed_window=first_w)
+
+    if stopped_by_guard:
+        payload["is_error"] = False
+        if not payload.get("result"):
+            pct_stop = (last_live_tokens / current_ctx_window * 100.0) if current_ctx_window else 0.0
+            payload["result"] = (
+                f"Stopped by live context guard at {pct_stop:.1f}% "
+                f"({last_live_tokens:,}/{current_ctx_window:,} tokens)."
             )
-        elif observed_windows and not active_model:
-            first_m, first_w = next(iter(observed_windows.items()))
-            active_model = first_m
-            current_ctx_window = resolve_context_window(active_model, cfg_eff, observed_window=first_w)
+    elif returncode != 0 and not payload.get("result"):
+        payload["is_error"] = True
+        payload["result"] = ("".join(raw_lines).strip() or f"claude exited with code {returncode}")
 
-        if stopped_by_guard:
-            payload["is_error"] = False
-            if not payload.get("result"):
-                pct_stop = (last_live_tokens / current_ctx_window * 100.0) if current_ctx_window else 0.0
-                payload["result"] = (
-                    f"Stopped by live context guard at {pct_stop:.1f}% "
-                    f"({last_live_tokens:,}/{current_ctx_window:,} tokens)."
-                )
-        elif returncode != 0 and not payload.get("result"):
-            payload["is_error"] = True
-            payload["result"] = ("".join(raw_lines).strip() or f"claude exited with code {returncode}")
-
-        payload["_returncode"] = returncode
-        payload["_log_path"] = str(log_path)
-        payload["_stopped_by_ctx_guard"] = stopped_by_guard
-        payload["_live_context_tokens"] = last_live_tokens
-        payload["_context_window"] = current_ctx_window
-        payload["_model"] = active_model
-
-        tokens = last_live_tokens if last_live_tokens > 0 else extract_context_tokens(payload)
-        pct = (tokens / current_ctx_window * 100.0) if current_ctx_window else 0.0
-        is_err = False if stopped_by_guard else (bool(payload.get("is_error")) or returncode != 0)
-        status = "guard_stop" if stopped_by_guard else ("error" if is_err else "in_review")
-        _moshi_job_end(job_id, is_error=is_err, message=f"{status} | ctx {pct:.1f}% | turn {turn}")
-        job_ended = True
-        return payload
-    finally:
-        if not job_ended:
-            _moshi_job_end(job_id, is_error=True, message=f"error | interrupted | turn {turn}")
+    payload["_returncode"] = returncode
+    payload["_log_path"] = str(log_path)
+    payload["_stopped_by_ctx_guard"] = stopped_by_guard
+    payload["_live_context_tokens"] = last_live_tokens
+    payload["_context_window"] = current_ctx_window
+    payload["_model"] = active_model
+    return payload
 
 
 def write_relay_handoff(
