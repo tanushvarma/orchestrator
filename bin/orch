@@ -27,6 +27,11 @@ MODEL_WINDOWS_FILE = STATE_DIR / "model_windows.json"
 DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000
 DEFAULT_CONTEXT_WARN_TOKENS = 80_000
 
+# agy first-check that runs (blind) before every Codex review (ADR 0016).
+EXT_AGENT_BIN = Path.home() / ".claude" / "bin" / "ext-agent"
+AGY_FIRST_CHECK_TIMEOUT_S = 1500
+AGY_FIRST_CHECK_GRACE_S = 60
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -1243,6 +1248,121 @@ def _run_cursor_review(
     return review_text, review_log
 
 
+def _build_agy_review_prompt(
+    task_id: str,
+    task: dict,
+    base: str,
+    issue_line: str,
+    brief_text: str,
+    commits: str,
+    status_short: str,
+    extra_section: str,
+) -> str:
+    """Review prompt for agy: rubric inlined, no shell/git instructions.
+
+    agy has no shell; ext-agent appends the commit list and a filtered diff itself.
+    """
+    rubric = _load_shared_review_rubric()
+    return (
+        "You are a read-only code reviewer. Apply this rubric and output format:\n\n"
+        f"{rubric}\n\n"
+        "---\n\n"
+        "Review the changes on this branch.\n"
+        f"Task ID: {task_id}\n"
+        f"Repo: {task['repo']}\n"
+        f"Branch: {task['branch']} (base: {base})\n"
+        f"{issue_line}\n"
+        f"Task Brief:\n{brief_text}\n\n"
+        f"Commits ({base}..HEAD):\n{commits or '(none)'}\n\n"
+        f"Working Tree Status:\n{status_short or '(clean)'}\n"
+        f"{extra_section}\n"
+        "The branch commit log and diff are appended below this prompt. Review only what they show; "
+        "do not ask for more context. Check spec compliance, correctness, edge cases, architecture, "
+        "and attribution hygiene. Cite every finding as path:line with the concrete risk and a fix.\n"
+    )
+
+
+def _run_agy_first_check(
+    task_id: str,
+    wt: Path,
+    base: str,
+    prompt: str,
+    review_num: int,
+    agy_log: Path,
+) -> tuple[str | None, str]:
+    """Run the agy first-check via ext-agent. Returns (text, "") or (None, skip_reason). Never raises."""
+    ext_agent = EXT_AGENT_BIN
+    if not (ext_agent.is_file() and os.access(ext_agent, os.X_OK)):
+        return None, f"ext-agent not found at {ext_agent}"
+
+    prompt_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=f"{task_id}-review-agy-", suffix=".md", delete=False
+        ) as f:
+            prompt_path = f.name
+            f.write(prompt)
+        cmd = [
+            str(ext_agent), "agy",
+            "-j", "review",
+            "-n", f"{task_id}-review-{review_num}",
+            "-d", str(wt),
+            "-b", base,
+            "-t", str(AGY_FIRST_CHECK_TIMEOUT_S),
+            "-f", prompt_path,
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(wt),
+                text=True,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=AGY_FIRST_CHECK_TIMEOUT_S + AGY_FIRST_CHECK_GRACE_S,
+            )
+        except subprocess.TimeoutExpired:
+            return None, f"timed out after {AGY_FIRST_CHECK_TIMEOUT_S + AGY_FIRST_CHECK_GRACE_S}s"
+        except OSError as exc:
+            return None, f"could not start ext-agent: {exc}"
+
+        if res.returncode != 0:
+            reason = {2: "usage error or refused", 3: "quota exhausted", 4: "failed or timed out"}.get(
+                res.returncode, "error"
+            )
+            detail = (res.stderr or "").strip().splitlines()
+            tail = f" ({detail[-1]})" if detail else ""
+            return None, f"ext-agent exit {res.returncode}: {reason}{tail}"
+
+        answer: str | None = None
+        for line in (res.stdout or "").splitlines():
+            if line.startswith("answer: "):
+                answer = line[len("answer: "):].strip()
+        if not answer:
+            return None, "ext-agent printed no answer path"
+        answer_path = Path(answer)
+        try:
+            text = answer_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            return None, f"cannot read answer file {answer_path}: {exc}"
+        if not text:
+            return None, f"empty answer file {answer_path}"
+
+        try:
+            agy_log.parent.mkdir(parents=True, exist_ok=True)
+            agy_log.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            return None, f"cannot write {agy_log}: {exc}"
+        return text, ""
+    except Exception as exc:  # the first-check must never break the Codex review
+        return None, f"unexpected error: {exc}"
+    finally:
+        if prompt_path:
+            try:
+                os.unlink(prompt_path)
+            except OSError:
+                pass
+
+
 def cmd_review(args: argparse.Namespace) -> None:
     ledger = load_ledger()
     task = ledger["tasks"].get(args.task_id)
@@ -1301,6 +1421,23 @@ def cmd_review(args: argparse.Namespace) -> None:
     review_num = int(task.get("review_count", 0)) + 1
     codex_log = LOGS_DIR / f"{args.task_id}-review-codex-{review_num}.md"
     cursor_log = LOGS_DIR / f"{args.task_id}-review-cursor-{review_num}.md"
+
+    # agy first-check: runs blind, before any Codex job. Cursor alone is the Codex fallback, so no agy there.
+    if need_codex:
+        agy_log = LOGS_DIR / f"{args.task_id}-review-agy-{review_num}.md"
+        agy_prompt = _build_agy_review_prompt(
+            args.task_id, task, base, issue_line, brief_text, commits, status_short, extra_section
+        )
+        agy_text, skip_reason = _run_agy_first_check(args.task_id, wt, base, agy_prompt, review_num, agy_log)
+        if agy_text is None:
+            print(f"WARN agy first-check skipped: {skip_reason}", file=sys.stderr)
+        else:
+            task["last_agy_review_log"] = str(agy_log)
+            task["updated_at"] = now_iso()
+            save_ledger(ledger)
+            print("=== AGY FIRST-CHECK ===")
+            print(agy_text)
+            print(f"\n[review saved: {agy_log}]\n", flush=True)
 
     review_env = os.environ.copy()
     review_env.pop("TMUX", None)
