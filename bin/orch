@@ -550,6 +550,35 @@ def run_claude_worker(
     return payload
 
 
+WORKER_ALWAYS_ON_RULES: tuple[str, ...] = (
+    "Never push or merge to the default branch; work lands through a PR after approval.",
+    "Run heavy local jobs (training, big test suites, process pools) via `~/.claude/bin/heavy-slot -- <cmd>`.",
+    "Never send secrets, credentials, competition/client data or personal details to external agents.",
+)
+
+
+def worker_always_on_rules() -> str:
+    """Always-on worker rules as a bullet block; every fresh-context worker prompt ends with it."""
+    return "".join(f"- {rule}\n" for rule in WORKER_ALWAYS_ON_RULES)
+
+
+def build_worker_prompt(branch: str, base_branch: str, brief: str, test_cmd: str | None = None) -> str:
+    test_hint = f"\nTest command: `{test_cmd}`" if test_cmd else ""
+    return (
+        "You are an autonomous coding worker operating in an isolated git worktree.\n"
+        f"Branch: {branch} (base: {base_branch})\n"
+        "Rules:\n"
+        "- Only modify files inside this worktree.\n"
+        "- Run relevant tests/checks before finishing.\n"
+        "- Commit your changes cleanly to this branch. Omit AI names and Co-Authored-By trailers.\n"
+        "- End with a concise summary: files changed, tests run + results, and any blockers or risks.\n"
+        f"{test_hint}\n\n"
+        f"Task Brief:\n{brief}\n\n"
+        "Always-on rules:\n"
+        f"{worker_always_on_rules()}"
+    )
+
+
 def write_relay_handoff(
     task_id: str,
     repo: str,
@@ -607,6 +636,7 @@ def write_relay_handoff(
         "- Finish the remaining work, run relevant tests/checks, and verify everything passes.\n"
         "- Commit your changes cleanly to this branch. Omit AI names and Co-Authored-By trailers.\n"
         "- End with a concise summary: files changed, tests run + results, and any blockers or risks.\n"
+        f"{worker_always_on_rules()}"
     )
     handoff_path.write_text(content, encoding="utf-8")
     return handoff_path
@@ -851,18 +881,7 @@ def cmd_spawn(args: argparse.Namespace) -> None:
         sys.exit(f"Failed to create worktree:\n{wt_res.stderr}")
 
     brief = read_text_or_file(args.brief)
-    test_hint = f"\nTest command: `{repo['test_cmd']}`" if repo.get("test_cmd") else ""
-    worker_prompt = (
-        "You are an autonomous coding worker operating in an isolated git worktree.\n"
-        f"Branch: {branch} (base: {base_branch})\n"
-        "Rules:\n"
-        "- Only modify files inside this worktree.\n"
-        "- Run relevant tests/checks before finishing.\n"
-        "- Commit your changes cleanly to this branch. Omit AI names and Co-Authored-By trailers.\n"
-        "- End with a concise summary: files changed, tests run + results, and any blockers or risks.\n"
-        f"{test_hint}\n\n"
-        f"Task Brief:\n{brief}\n"
-    )
+    worker_prompt = build_worker_prompt(branch, base_branch, brief, repo.get("test_cmd"))
 
     budget = resolve_budget_arg(args, cfg)
     max_relays = args.max_relays if args.max_relays is not None else int(cfg.get("default_max_relays", 3))
@@ -955,7 +974,9 @@ def cmd_resume(args: argparse.Namespace) -> None:
             f"Diff stat vs base:\n{git_stat or '(none)'}\n\n"
             "Review feedback to address:\n"
             f"{feedback}\n\n"
-            "Rules: address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary."
+            "Rules: address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary.\n"
+            "Always-on rules:\n"
+            f"{worker_always_on_rules()}"
         )
         resume_sid = None
         mode = "fresh-reset"
