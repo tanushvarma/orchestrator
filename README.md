@@ -1,15 +1,15 @@
 # orchestrator
 
-A local-first control hub for running several AI coding agents across multiple repositories from one terminal. A single Claude orchestrator session plans and drives reviews; Claude Code workers do the implementation in isolated git worktrees. agy (Antigravity) is the architect and researcher, Codex is the reviewer, and Cursor is a fallback only.
+A local-first control hub for running several AI coding agents across multiple repositories from one terminal. A single Claude orchestrator session plans and drives reviews; Claude Code workers do the implementation in isolated git worktrees. agy (Antigravity) is the architect, researcher and first reviewer (PRO), Codex is the second reviewer, CodeRabbit reviews last for correctness-core, and Cursor is a fallback only when Codex is unavailable.
 
 ## How work flows
 
 Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)):
 
 - **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
-- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → Codex pass 1.
-- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
-- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
+- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → one review pass (agy PRO → Codex gpt-6.3-astra xhigh).
+- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → one review pass (agy PRO → Codex gpt-6.3-astra xhigh).
+- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → one review pass (agy PRO → Codex gpt-6.3-astra xhigh), plus CodeRabbit last for correctness-core → final diff approval.
 
 When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
 
@@ -35,7 +35,7 @@ Every change lands through a GitHub PR after approval.
   - `claude` (Claude Code): workers spawned by `orch spawn`/`resume`, and usage in `agentboard`.
   - `codex`: `orch review` (read-only reviewer) and usage in `agentboard`.
   - `cursor-agent` (Cursor CLI): optional fallback reviewer for `orch review` when Codex is unavailable.
-  - `agy` (Antigravity): architect (PRO) and researcher (FLASH) calls, and its usage in `agentboard`.
+  - `agy` (Antigravity): architect and first reviewer (PRO) and researcher (FLASH) calls, and its usage in `agentboard`.
   - `gh`: opening and merging PRs from `orch merge` (every change lands via a PR).
 - `ask-local` additionally needs `llama-server` (llama.cpp) and local GGUF models.
 - `bin/focus` needs `osascript` and `spotify_player`, so it is macOS-only as written. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to the directory for daily notes.

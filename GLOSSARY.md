@@ -21,7 +21,7 @@ At most 3 consecutive Auto-Handoff Relays per task before the orchestrator pause
 The state of a task whose worker hit the Context Guard after the Relay Budget was used up. Its branch and latest handoff note are kept until the user decides how to proceed.
 
 ## Read-Only Reviewer
-An external agent reviewing an exact diff scope against a shared rubric, without editing anything. Codex is the reviewer; Cursor is only a fallback when Codex is unavailable.
+An external agent reviewing an exact diff scope against a shared rubric, without editing anything. agy PRO does the first review and Codex the second; CodeRabbit reviews last for Correctness-core; Cursor is only a fallback when Codex is unavailable.
 
 ## Build Policy
 The rules for WHAT must happen on any code change: lane and track, gates, reviews, model routing and the harness freeze.
@@ -35,13 +35,13 @@ Work on an `exp/*` branch or under `experiments/`, with no grilling, gates or PR
 _Avoid_: spike, prototype
 
 ## Small Track
-A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one Codex review pass.
+A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one review pass (agy PRO → Codex gpt-6.3-astra xhigh).
 
 ## Medium Track
-A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a plan, a Codex plan check, the user's OK, the build, then two Codex review passes.
+A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a plan, a Codex plan check, the user's OK, the build, then one review pass (agy PRO → Codex gpt-6.3-astra xhigh).
 
 ## Feature Track
-A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, two Codex passes (plus CodeRabbit if Correctness-core), and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
+A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, one review pass (agy PRO → Codex gpt-6.3-astra xhigh), plus CodeRabbit last if Correctness-core, and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
 
 ## Correctness-core
 Code whose bugs silently corrupt results: metrics, keys, data splits, leakage guards, targets and label alignment, output writers, scoring and evaluation, ranking and fallback logic, numeric math.
