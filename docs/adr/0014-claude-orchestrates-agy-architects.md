@@ -1,6 +1,6 @@
 # ADR 0014: Claude orchestrates; agy is architect and researcher; Codex, Cursor and CodeRabbit review
 
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by 0015 (Cursor second opinion)
 - **Date:** 2026-12-11
 - **Supersedes:** ADR 0009 decision 2 (agy or Claude as interchangeable orchestrator).
 

@@ -1,27 +1,54 @@
 # Orchestrator Glossary
 
-Domain terms for the multi-repo orchestrator. Current setup: Herder (ADR 0008).
+Domain terms for the multi-repo orchestrator. Current setup: tmux + `orch` (ADR 0009), Claude orchestrating (ADR 0014), a 120k-token budget (ADR 0010) and the build policy (ADR 0015).
 
 ## Orchestrator Session
-The Herder session (Claude, or agy experimentally) on the `orchestrator` project acting as Product Owner / Project Manager. It plans, grills, writes ADRs, and delegates all execution to Worker Sessions.
+The Claude session on the `orchestrator` project acting as Product Owner / Project Manager. It plans, grills, writes ADRs, and delegates all code writing to Worker Sessions.
 
 ## Worker Session
-A Herder session the orchestrator starts for one piece of work, on its own worktree and branch, identified by its session id: in another repo via `herder session new`, or in the orchestrator's repo via Herder's `spawn` (a child). It sees only its task text and runs on a chosen account (`claude-main`, `codex-main`, `cursor-main`) and permission mode (`read-only`, `ask`, `auto-edit`, `full-access`).
+A Claude Code session the orchestrator starts for one piece of work, on its own worktree and branch. It sees only its task brief plus the always-on worker rules.
 
 ## Context Guard
-The instruction-based safety rule appended to every Worker Session task: once the child's context occupancy reaches about 28% of its window, it commits work in progress and ends its turn with a HANDOFF block. (Pre-T3, this was a hard kill enforced by `orch`; see ADR 0006, superseded.)
+The hard stop on a Worker Session once its context reaches the absolute token budget (120k by default), with a warning at 80k. The same numbers apply whatever the model's window.
 
 ## Auto-Handoff Relay
-Starting a fresh Worker Session after a guard stop: new worktree, fast-forward onto the previous child's branch, and continue from the HANDOFF block plus the original brief.
+Starting a fresh Worker Session after a guard stop, on the same worktree and branch, continuing from a relay handoff note plus the original brief.
 
 ## Relay Budget
 At most 3 consecutive Auto-Handoff Relays per task before the orchestrator pauses for human review.
 
 ## Paused (Context)
-The state of a task whose child hit the Context Guard after the Relay Budget was used up. Its branch and latest HANDOFF block are kept until the user decides how to proceed.
+The state of a task whose worker hit the Context Guard after the Relay Budget was used up. Its branch and latest handoff note are kept until the user decides how to proceed.
 
 ## Read-Only Reviewer
-A Codex (and, for high-risk / AI-ML / architecture diffs, Cursor) Worker Session in Herder's `read-only` mode, reviewing `git diff <default>...<branch>` against the rubric in `~/.codex/AGENTS.md`. Herder refuses every write and command it attempts.
+An external agent reviewing an exact diff scope against a shared rubric, without editing anything. Codex is the reviewer; Cursor is only a fallback when Codex is unavailable.
+
+## Build Policy
+The rules for WHAT must happen on any code change: lane and track, gates, reviews, model routing and the harness freeze.
+_Avoid_: runbook, process
+
+## Runbook
+HOW the orchestrator carries out the Build Policy, step by step. It never restates the policy.
+
+## Experiment Lane
+Work on an `exp/*` branch or under `experiments/`, with no grilling, gates or PR. Promoting its code into shared pipeline, split, metric, scoring or submission code goes through a track.
+_Avoid_: spike, prototype
+
+## Small Track
+A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one Codex review pass.
+
+## Medium Track
+A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a plan, a Codex plan check, the user's OK, the build, then two Codex review passes.
+
+## Feature Track
+A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, two Codex passes (plus CodeRabbit if Correctness-core), and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
+
+## Correctness-core
+Code whose bugs silently corrupt results: metrics, keys, data splits, leakage guards, targets and label alignment, output writers, scoring and evaluation, ranking and fallback logic, numeric math.
+
+## Harness Backlog
+The list of pending harness ideas (rules, skills, hooks, tooling), applied in one batch at most every 2 weeks. Only a breakage that blocks project work skips the queue.
+_Avoid_: todo list
 
 ---
 

@@ -1,6 +1,6 @@
 # ADR 0009: Return to tmux + orch
 
-- **Status:** Accepted; decision 2 superseded by ADR 0014
+- **Status:** Accepted; decision 2 superseded by ADR 0014; partly superseded by 0015 (notifications and handoff)
 - **Date:** 2026-12-10
 - **Supersedes:** ADR 0007 (T3 Code), ADR 0008 (Herder). Re-activates ADR 0005 (orch-hud / slaves dashboard) and ADR 0006 (live context guard).
 
