@@ -7,9 +7,11 @@ A local-first control hub for running several AI coding agents across multiple r
 Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)):
 
 - **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
-- **Small track** (≤ 3 files, no interface change): plan → OK → build → Codex pass 1.
+- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → Codex pass 1.
 - **Medium track** (no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
-- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
+- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
+
+When tracks overlap, the stricter track wins.
 
 Every change lands through a GitHub PR after approval.
 
@@ -17,7 +19,7 @@ Every change lands through a GitHub PR after approval.
 
 | Command | What it does |
 | --- | --- |
-| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex (Cursor via `--reviewer cursor` as a fallback only), tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
+| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex (`--reviewer cursor` as a fallback when Codex is unavailable; `--reviewer both` is kept only for compatibility, requires Codex and runs both), tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
 | `bin/orch-hud` | Textual TUI dashboard of live workers, subagents, reviewers and local-model runs. |
 | `bin/agentboard` | Live terminal dashboard of token usage and plan limits per agent (Claude Code, Codex, agy, local model). |
 | `bin/ask-local` | Runs a prompt, or a full-screen chat, on a local llama.cpp model from `local-models.json`, so agents and scripts can delegate low-stakes text tasks offline. |
