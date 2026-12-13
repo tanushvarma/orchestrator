@@ -3,6 +3,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
+import fcntl
 import json
 import os
 import shlex
@@ -21,6 +23,7 @@ STATE_DIR = HUB_DIR / "state"
 LOGS_DIR = STATE_DIR / "logs"
 HANDOFFS_DIR = STATE_DIR / "handoffs"
 LEDGER_FILE = STATE_DIR / "ledger.json"
+LEDGER_LOCK_FILE = STATE_DIR / "ledger.lock"
 MODEL_WINDOWS_FILE = STATE_DIR / "model_windows.json"
 
 # Absolute context policy, independent of the model's real window.
@@ -77,6 +80,29 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 def save_ledger(ledger: dict) -> None:
     _atomic_write_json(LEDGER_FILE, ledger)
+
+
+@contextlib.contextmanager
+def _ledger_lock():
+    """Exclusive advisory lock around a ledger read-modify-write."""
+    LEDGER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LEDGER_LOCK_FILE.open("a") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+
+
+def update_task_fields(task_id: str, fields: dict) -> None:
+    """Reload the ledger under the lock and merge only `fields` into one task.
+
+    Use after long-running steps so a stale snapshot never overwrites other changes.
+    """
+    with _ledger_lock():
+        ledger = load_ledger()
+        ledger.setdefault("tasks", {}).setdefault(task_id, {}).update(fields)
+        save_ledger(ledger)
 
 
 def load_model_windows() -> dict[str, int]:
@@ -1363,6 +1389,37 @@ def _run_agy_first_check(
                 pass
 
 
+def _agy_first_check_step(
+    task_id: str,
+    task: dict,
+    wt: Path,
+    base: str,
+    review_num: int,
+    issue_line: str,
+    brief_text: str,
+    commits: str,
+    status_short: str,
+    extra_section: str,
+) -> None:
+    """Whole agy first-check (prompt, run, copy, ledger). Never raises: any failure is one WARN line."""
+    try:
+        agy_log = LOGS_DIR / f"{task_id}-review-agy-{review_num}.md"
+        agy_prompt = _build_agy_review_prompt(
+            task_id, task, base, issue_line, brief_text, commits, status_short, extra_section
+        )
+        agy_text, skip_reason = _run_agy_first_check(task_id, wt, base, agy_prompt, review_num, agy_log)
+        if agy_text is None:
+            print(f"WARN agy first-check skipped: {skip_reason}", file=sys.stderr)
+            return
+        update_task_fields(task_id, {"last_agy_review_log": str(agy_log), "updated_at": now_iso()})
+    except Exception as exc:
+        print(f"WARN agy first-check skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+    print("=== AGY FIRST-CHECK ===")
+    print(agy_text)
+    print(f"\n[review saved: {agy_log}]\n", flush=True)
+
+
 def cmd_review(args: argparse.Namespace) -> None:
     ledger = load_ledger()
     task = ledger["tasks"].get(args.task_id)
@@ -1424,20 +1481,9 @@ def cmd_review(args: argparse.Namespace) -> None:
 
     # agy first-check: runs blind, before any Codex job. Cursor alone is the Codex fallback, so no agy there.
     if need_codex:
-        agy_log = LOGS_DIR / f"{args.task_id}-review-agy-{review_num}.md"
-        agy_prompt = _build_agy_review_prompt(
-            args.task_id, task, base, issue_line, brief_text, commits, status_short, extra_section
+        _agy_first_check_step(
+            args.task_id, task, wt, base, review_num, issue_line, brief_text, commits, status_short, extra_section
         )
-        agy_text, skip_reason = _run_agy_first_check(args.task_id, wt, base, agy_prompt, review_num, agy_log)
-        if agy_text is None:
-            print(f"WARN agy first-check skipped: {skip_reason}", file=sys.stderr)
-        else:
-            task["last_agy_review_log"] = str(agy_log)
-            task["updated_at"] = now_iso()
-            save_ledger(ledger)
-            print("=== AGY FIRST-CHECK ===")
-            print(agy_text)
-            print(f"\n[review saved: {agy_log}]\n", flush=True)
 
     review_env = os.environ.copy()
     review_env.pop("TMUX", None)
@@ -1470,11 +1516,15 @@ def cmd_review(args: argparse.Namespace) -> None:
 
     if results:
         saved_logs = {name: str(path) for name, (_, path) in results.items()}
-        task["review_count"] = review_num
-        task["last_review_logs"] = saved_logs
-        task["last_review_log"] = saved_logs.get("codex") or next(iter(saved_logs.values()))
-        task["updated_at"] = now_iso()
-        save_ledger(ledger)
+        update_task_fields(
+            args.task_id,
+            {
+                "review_count": review_num,
+                "last_review_logs": saved_logs,
+                "last_review_log": saved_logs.get("codex") or next(iter(saved_logs.values())),
+                "updated_at": now_iso(),
+            },
+        )
 
     if reviewer == "both":
         for name, label in (("codex", "CODEX REVIEW"), ("cursor", "CURSOR REVIEW")):

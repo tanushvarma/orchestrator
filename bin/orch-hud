@@ -656,7 +656,7 @@ def discover_reviewers() -> list[AgentEntry]:
         live_log = paths.get("live")
         md_path = paths.get("md")
 
-        m = re.match(r"^(?P<task_id>.+)-review-(?P<reviewer>codex|cursor)-(?P<num>\d+)$", stem)
+        m = re.match(r"^(?P<task_id>.+)-review-(?P<reviewer>codex|cursor|agy)-(?P<num>\d+)$", stem)
         if m:
             task_id = m.group("task_id")
             reviewer = m.group("reviewer")
