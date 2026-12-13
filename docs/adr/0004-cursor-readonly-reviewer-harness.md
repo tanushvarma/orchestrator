@@ -1,6 +1,6 @@
 # ADR 0004: Tiered Read-Only Cursor Code Reviewer Harness (`orch review --reviewer`)
 
-- **Status:** Amended by ADR 0007 (2026-12-10) — rubric kept, `orch review` retired
+- **Status:** Amended by ADR 0007 (2026-12-10) — rubric kept, `orch review` retired; partly superseded by 0015 (tiered review)
 - **Date:** 2026-12-03
 
 ## Context
