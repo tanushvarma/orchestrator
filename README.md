@@ -1,12 +1,23 @@
 # orchestrator
 
-A local-first control hub for running several AI coding agents (Claude Code, Gemini/agy, Codex, Cursor) across multiple repositories from one terminal. A single orchestrator session plans and reviews; workers do the implementation in isolated git worktrees.
+A local-first control hub for running several AI coding agents across multiple repositories from one terminal. A single Claude orchestrator session plans and drives reviews; Claude Code workers do the implementation in isolated git worktrees. agy (Antigravity) is the architect and researcher, Codex is the reviewer, and Cursor is a fallback only.
+
+## How work flows
+
+Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)):
+
+- **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
+- **Small track** (≤ 3 files, no interface change): plan → OK → build → Codex pass 1.
+- **Medium track** (no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
+- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
+
+Every change lands through a GitHub PR after approval.
 
 ## Tools
 
 | Command | What it does |
 | --- | --- |
-| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex and/or Cursor, tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
+| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex (Cursor via `--reviewer cursor` as a fallback only), tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
 | `bin/orch-hud` | Textual TUI dashboard of live workers, subagents, reviewers and local-model runs. |
 | `bin/agentboard` | Live terminal dashboard of token usage and plan limits per agent (Claude Code, Codex, agy, local model). |
 | `bin/ask-local` | Runs a prompt, or a full-screen chat, on a local llama.cpp model from `local-models.json`, so agents and scripts can delegate low-stakes text tasks offline. |
@@ -21,8 +32,8 @@ A local-first control hub for running several AI coding agents (Claude Code, Gem
 - Agent CLIs, only for the features that use them:
   - `claude` (Claude Code): workers spawned by `orch spawn`/`resume`, and usage in `agentboard`.
   - `codex`: `orch review` (read-only reviewer) and usage in `agentboard`.
-  - `cursor-agent` (Cursor CLI): optional second reviewer for `orch review`.
-  - `agy` (Antigravity): orchestrator role and its usage in `agentboard`.
+  - `cursor-agent` (Cursor CLI): optional fallback reviewer for `orch review` when Codex is unavailable.
+  - `agy` (Antigravity): architect (PRO) and researcher (FLASH) calls, and its usage in `agentboard`.
   - `gh`: opening and merging PRs from `orch merge` (every change lands via a PR).
 - `ask-local` additionally needs `llama-server` (llama.cpp) and local GGUF models.
 - `bin/focus` needs `osascript` and `spotify_player`, so it is macOS-only as written. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to the directory for daily notes.
@@ -38,7 +49,7 @@ bin/orch --help
 
 ## Design
 
-Decisions are recorded as ADRs in [`docs/adr/`](docs/adr/) (read-only reviewer harnesses, the HUD, context-budget handoff, focus timer, local LLM agent, and more). ADR 0009 is the current workspace decision (tmux + `orch`); ADRs 0007 and 0008 were tried and superseded. Domain terms are in [`GLOSSARY.md`](GLOSSARY.md).
+Decisions are recorded as ADRs in [`docs/adr/`](docs/adr/) (read-only reviewer harnesses, the HUD, context-budget handoff, focus timer, local LLM agent, and more). ADR 0009 is the current workspace decision (tmux + `orch`), ADR 0014 sets the agent roles and ADR 0015 the build policy; ADRs 0007 and 0008 were tried and superseded. Harness ideas wait in [`docs/harness-backlog.md`](docs/harness-backlog.md) for the next 2-weekly batch. Domain terms are in [`GLOSSARY.md`](GLOSSARY.md).
 
 ## Tests
 
