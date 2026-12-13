@@ -553,7 +553,7 @@ def run_claude_worker(
 WORKER_ALWAYS_ON_RULES: tuple[str, ...] = (
     "Never push or merge to the default branch; work lands through a PR after approval.",
     "Run heavy local jobs (training, big test suites, process pools) via `~/.claude/bin/heavy-slot -- <cmd>`.",
-    "Never send secrets, credentials, competition/client data or personal details to external agents.",
+    "Never send secrets, credentials, private or proprietary data (including competition/client data and personal details) to external agents.",
 )
 
 
@@ -984,7 +984,9 @@ def cmd_resume(args: argparse.Namespace) -> None:
         prompt = (
             "Review feedback to address:\n"
             f"{feedback}\n\n"
-            "Address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary."
+            "Address the feedback, run tests, commit cleanly without AI attribution, and return a concise summary.\n"
+            "Always-on rules:\n"
+            f"{worker_always_on_rules()}"
         )
         resume_sid = task["session_id"]
         mode = "resumed"

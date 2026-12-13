@@ -1,3 +1,4 @@
+import argparse
 import importlib.util
 import sys
 from importlib.machinery import SourceFileLoader
@@ -21,7 +22,7 @@ orch = _load("orch_brief_mod", "orch")
 REQUIRED_RULES = (
     "Never push or merge to the default branch; work lands through a PR after approval.",
     "Run heavy local jobs (training, big test suites, process pools) via `~/.claude/bin/heavy-slot -- <cmd>`.",
-    "Never send secrets, credentials, competition/client data or personal details to external agents.",
+    "Never send secrets, credentials, private or proprietary data (including competition/client data and personal details) to external agents.",
 )
 
 
@@ -60,3 +61,56 @@ def test_relay_handoff_ends_with_always_on_rules(tmp_path, monkeypatch):
         brief="Brief",
     )
     _assert_ends_with_rules(path.read_text(encoding="utf-8"))
+
+
+def _run_resume(tmp_path, monkeypatch, task_extra: dict, force_fresh: bool = False) -> dict:
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    task = {
+        "task_id": "t1",
+        "repo": "r",
+        "worktree": str(worktree),
+        "branch": "orch/x",
+        "base_branch": "main",
+        "turns": 1,
+        "status": "in_review",
+        **task_extra,
+    }
+    ledger = {"tasks": {"t1": task}}
+    captured: dict = {}
+
+    def fake_guard(**kwargs):
+        captured.update(kwargs)
+        kwargs["task_rec"]["last_log"] = str(tmp_path / "log.json")
+        return {"result": "done"}, 0
+
+    monkeypatch.setattr(orch, "load_config", lambda: {})
+    monkeypatch.setattr(orch, "load_ledger", lambda: ledger)
+    monkeypatch.setattr(orch, "run", lambda *a, **k: SimpleNamespace(stdout="", stderr="", returncode=0))
+    monkeypatch.setattr(orch, "run_worker_with_context_guard", fake_guard)
+    args = argparse.Namespace(
+        task_id="t1",
+        feedback="Fix the bug.",
+        force_fresh=force_fresh,
+        max_relays=None,
+        agent=None,
+        model=None,
+        allowed_tools=None,
+    )
+    orch.cmd_resume(args)
+    return captured
+
+
+def test_resume_same_session_prompt_ends_with_always_on_rules(tmp_path, monkeypatch):
+    captured = _run_resume(tmp_path, monkeypatch, {"session_id": "sid-old"})
+    assert captured["initial_resume_sid"] == "sid-old"
+    assert "Fix the bug." in captured["initial_prompt"]
+    _assert_ends_with_rules(captured["initial_prompt"])
+
+
+def test_resume_fresh_reset_prompt_ends_with_rules_and_clears_session(tmp_path, monkeypatch):
+    captured = _run_resume(tmp_path, monkeypatch, {"session_id": "sid-old", "needs_reset": True})
+    assert captured["initial_resume_sid"] is None
+    assert "fresh 0%-context worker" in captured["initial_prompt"]
+    assert "Fix the bug." in captured["initial_prompt"]
+    _assert_ends_with_rules(captured["initial_prompt"])
