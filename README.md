@@ -7,9 +7,9 @@ A local-first control hub for running several AI coding agents across multiple r
 Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)):
 
 - **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
-- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → Codex pass 1.
-- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
-- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
+- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → 1 review pass.
+- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → one review pass (agy PRO + Codex gpt-6.3-astra).
+- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → one review pass (agy PRO + Codex gpt-6.3-astra), plus CodeRabbit last for correctness-core → final diff approval.
 
 When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
 

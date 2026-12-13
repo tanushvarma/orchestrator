@@ -35,13 +35,13 @@ Work on an `exp/*` branch or under `experiments/`, with no grilling, gates or PR
 _Avoid_: spike, prototype
 
 ## Small Track
-A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one Codex review pass.
+A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one review pass (agy PRO + Codex gpt-6.3-astra).
 
 ## Medium Track
-A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a plan, a Codex plan check, the user's OK, the build, then two Codex review passes.
+A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a plan, a Codex plan check, the user's OK, the build, then one review pass (agy PRO + Codex gpt-6.3-astra).
 
 ## Feature Track
-A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, two Codex passes (plus CodeRabbit if Correctness-core), and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
+A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, one review pass (agy PRO + Codex gpt-6.3-astra) (plus CodeRabbit if Correctness-core), and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
 
 ## Correctness-core
 Code whose bugs silently corrupt results: metrics, keys, data splits, leakage guards, targets and label alignment, output writers, scoring and evaluation, ranking and fallback logic, numeric math.
