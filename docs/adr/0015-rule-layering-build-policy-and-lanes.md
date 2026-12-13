@@ -17,9 +17,9 @@ The same rules (tracks, reviewer routing, merge policy, heavy jobs, grilling) we
 3. **Lanes and tracks.** Every change states its lane and track before starting:
    - **Experiment lane:** `exp/*` branches or `experiments/`; no grilling, gates or PR. Promoting experiment code into shared pipeline, split, metric, scoring or submission code goes through a track.
    - **Small track:** ≤ 3 files, no interface, data-model or architecture change, and not correctness-core. Short plan, OK, build, Codex pass 1.
-   - **Medium track:** any size, but no interface, data-model or architecture change and not correctness-core. Plan, Codex plan check, OK, build, Codex passes 1 and 2.
+   - **Medium track:** more than 3 files, no interface, data-model or architecture change, and not correctness-core. Plan, Codex plan check, OK, build, Codex passes 1 and 2.
    - **Feature track:** interface, data-model or architecture change, or any correctness-core change. One agy PRO design call, grilling with an ADR, then before Gate 1 the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code; Gate 1 (plan), build, Codex passes 1 and 2, CodeRabbit last if correctness-core, Gate 2 (final diff).
-   - When tracks overlap, the stricter track wins (Feature over Medium over Small).
+   - When tracks overlap, the stricter track wins: a Small or Medium change that meets any Feature criterion goes to Feature.
 4. **One agy PRO call per Feature build.** A single architect call produces the design options and the full decision tree. The same conversation is resumed with `-r <id>` for mid-grill consults and the end audit, instead of starting new calls.
 5. **Codex first for read-only work.** Codebase Q&A, log reading, plan checks and reviews go to Codex; research and design go to agy. A Claude subagent is used only when those fail or the repo is closed to external agents.
 6. **Cursor is fallback-only.** It reviews only when Codex is unavailable. Pass 2 is Codex with a different model, not Cursor. `orch review --reviewer cursor` is the fallback. `--reviewer both` is kept only as a compatibility option: it requires Codex and runs both reviewers. Cursor log parsing in `orch-hud` stays.

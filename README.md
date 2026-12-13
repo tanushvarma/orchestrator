@@ -8,10 +8,10 @@ Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-
 
 - **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
 - **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → Codex pass 1.
-- **Medium track** (no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
+- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): plan → Codex plan check → OK → build → Codex passes 1 and 2.
 - **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → Codex passes 1 and 2, plus CodeRabbit last for correctness-core → final diff approval.
 
-When tracks overlap, the stricter track wins.
+When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
 
 Every change lands through a GitHub PR after approval.
 
