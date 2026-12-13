@@ -588,11 +588,17 @@ def discover_claude_subagents(
 
 def _parse_review_verdict(text: str) -> str:
     for line in text.splitlines()[:25]:
-        cleaned = re.sub(r"[*`#_:\-]+", " ", line).strip().upper()
+        # Keep "_" so CHANGES_REQUESTED survives; markdown emphasis underscores are
+        # handled by the letter/digit-only boundaries below.
+        cleaned = re.sub(r"[*`#:\-]+", " ", line).strip().upper()
         if not cleaned:
             continue
-        for verdict in ("CHANGES_REQUESTED", "BLOCKED", "APPROVE"):
-            if re.search(rf"\b{verdict}\b", cleaned):
+        for verdict, pattern in (
+            ("CHANGES_REQUESTED", r"CHANGES[\s_]+REQUESTED"),
+            ("BLOCKED", r"BLOCKED"),
+            ("APPROVE", r"APPROVE"),
+        ):
+            if re.search(rf"(?<![A-Z0-9]){pattern}(?![A-Z0-9])", cleaned):
                 return verdict
     return "UNKNOWN"
 
@@ -849,7 +855,7 @@ def _agent_card_type(entry: AgentEntry) -> str:
         return "local"
     if entry.squad == "review":
         rev = str(entry.extra.get("reviewer") or "").lower()
-        if rev in ("codex", "cursor"):
+        if rev in ("codex", "cursor", "agy"):
             return rev
         return "review"
     return "agy-sub"

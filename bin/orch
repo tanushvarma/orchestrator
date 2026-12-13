@@ -94,15 +94,39 @@ def _ledger_lock():
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
-def update_task_fields(task_id: str, fields: dict) -> None:
-    """Reload the ledger under the lock and merge only `fields` into one task.
+def mutate_task(task_id: str, mutate: Callable[[dict], object]) -> tuple[bool, object]:
+    """Reload the ledger under the lock, apply `mutate` to one task in place, save.
 
-    Use after long-running steps so a stale snapshot never overwrites other changes.
+    Returns (found, mutate's return value). A task missing from the ledger is left
+    alone: (False, None), nothing saved. Use after long-running steps so a stale
+    snapshot never overwrites other changes.
     """
     with _ledger_lock():
         ledger = load_ledger()
-        ledger.setdefault("tasks", {}).setdefault(task_id, {}).update(fields)
+        task = ledger.get("tasks", {}).get(task_id)
+        if task is None:
+            return False, None
+        result = mutate(task)
         save_ledger(ledger)
+        return True, result
+
+
+def update_task_fields(task_id: str, fields: dict) -> bool:
+    """Merge only `fields` into one task (see mutate_task). False if the task is gone."""
+    found, _ = mutate_task(task_id, lambda task: task.update(fields))
+    return found
+
+
+def reserve_review_num(task_id: str) -> int | None:
+    """Reserve the next review number under the ledger lock so concurrent reviews never share one."""
+
+    def _reserve(task: dict) -> int:
+        num = max(int(task.get("review_count", 0) or 0), int(task.get("review_reserved", 0) or 0)) + 1
+        task["review_reserved"] = num
+        return num
+
+    found, num = mutate_task(task_id, _reserve)
+    return int(num) if found else None  # type: ignore[arg-type]
 
 
 def load_model_windows() -> dict[str, int]:
@@ -1278,15 +1302,15 @@ def _build_agy_review_prompt(
     task_id: str,
     task: dict,
     base: str,
+    head_sha: str,
     issue_line: str,
     brief_text: str,
-    commits: str,
-    status_short: str,
     extra_section: str,
 ) -> str:
-    """Review prompt for agy: rubric inlined, no shell/git instructions.
+    """Review prompt for agy: rubric inlined, no shell/git instructions, no repo state.
 
-    agy has no shell; ext-agent appends the commit list and a filtered diff itself.
+    agy has no shell; ext-agent appends the privacy-filtered commit log and diff itself,
+    so nothing unfiltered from the worktree (file names, commit subjects) goes in here.
     """
     rubric = _load_shared_review_rubric()
     return (
@@ -1297,10 +1321,9 @@ def _build_agy_review_prompt(
         f"Task ID: {task_id}\n"
         f"Repo: {task['repo']}\n"
         f"Branch: {task['branch']} (base: {base})\n"
+        f"Head commit: {head_sha}\n"
         f"{issue_line}\n"
-        f"Task Brief:\n{brief_text}\n\n"
-        f"Commits ({base}..HEAD):\n{commits or '(none)'}\n\n"
-        f"Working Tree Status:\n{status_short or '(clean)'}\n"
+        f"Task Brief:\n{brief_text}\n"
         f"{extra_section}\n"
         "The branch commit log and diff are appended below this prompt. Review only what they show; "
         "do not ask for more context. Check spec compliance, correctness, edge cases, architecture, "
@@ -1314,7 +1337,6 @@ def _run_agy_first_check(
     base: str,
     prompt: str,
     review_num: int,
-    agy_log: Path,
 ) -> tuple[str | None, str]:
     """Run the agy first-check via ext-agent. Returns (text, "") or (None, skip_reason). Never raises."""
     ext_agent = EXT_AGENT_BIN
@@ -1372,12 +1394,6 @@ def _run_agy_first_check(
             return None, f"cannot read answer file {answer_path}: {exc}"
         if not text:
             return None, f"empty answer file {answer_path}"
-
-        try:
-            agy_log.parent.mkdir(parents=True, exist_ok=True)
-            agy_log.write_text(text + "\n", encoding="utf-8")
-        except OSError as exc:
-            return None, f"cannot write {agy_log}: {exc}"
         return text, ""
     except Exception as exc:  # the first-check must never break the Codex review
         return None, f"unexpected error: {exc}"
@@ -1389,6 +1405,16 @@ def _run_agy_first_check(
                 pass
 
 
+def _one_line(text: object) -> str:
+    return " ".join(str(text).split())
+
+
+def _worktree_head(wt: Path) -> str | None:
+    res = run(["git", "rev-parse", "HEAD"], cwd=wt, check=False)
+    sha = (res.stdout or "").strip()
+    return sha if res.returncode == 0 and sha else None
+
+
 def _agy_first_check_step(
     task_id: str,
     task: dict,
@@ -1397,27 +1423,63 @@ def _agy_first_check_step(
     review_num: int,
     issue_line: str,
     brief_text: str,
-    commits: str,
-    status_short: str,
     extra_section: str,
 ) -> None:
-    """Whole agy first-check (prompt, run, copy, ledger). Never raises: any failure is one WARN line."""
+    """Whole agy first-check (prompt, run, copy, ledger, output). Never raises.
+
+    Any failure before the review is saved is one `WARN agy first-check skipped:` line.
+    """
     try:
-        agy_log = LOGS_DIR / f"{task_id}-review-agy-{review_num}.md"
-        agy_prompt = _build_agy_review_prompt(
-            task_id, task, base, issue_line, brief_text, commits, status_short, extra_section
-        )
-        agy_text, skip_reason = _run_agy_first_check(task_id, wt, base, agy_prompt, review_num, agy_log)
-        if agy_text is None:
-            print(f"WARN agy first-check skipped: {skip_reason}", file=sys.stderr)
+        head_sha = _worktree_head(wt)
+        if head_sha is None:
+            print("WARN agy first-check skipped: cannot resolve worktree HEAD", file=sys.stderr)
             return
-        update_task_fields(task_id, {"last_agy_review_log": str(agy_log), "updated_at": now_iso()})
+        agy_log = LOGS_DIR / f"{task_id}-review-agy-{review_num}.md"
+        agy_prompt = _build_agy_review_prompt(task_id, task, base, head_sha, issue_line, brief_text, extra_section)
+        agy_text, skip_reason = _run_agy_first_check(task_id, wt, base, agy_prompt, review_num)
+        if agy_text is None:
+            print(f"WARN agy first-check skipped: {_one_line(skip_reason)}", file=sys.stderr)
+            return
+        head_after = _worktree_head(wt)
+        if head_after != head_sha:
+            print(
+                f"WARN agy first-check skipped: worktree HEAD moved from {head_sha[:12]} to "
+                f"{(head_after or 'unknown')[:12]} during the check; result discarded",
+                file=sys.stderr,
+            )
+            return
+        agy_log.parent.mkdir(parents=True, exist_ok=True)
+        agy_log.write_text(agy_text + "\n", encoding="utf-8")
+
+        # The review is saved from here on: a ledger failure is reported, never silently orphaned.
+        def _record_agy(t: dict) -> None:
+            # Never let an older, later-finishing review replace a newer pointer.
+            if review_num >= int(t.get("last_agy_review_num", 0) or 0):
+                t["last_agy_review_log"] = str(agy_log)
+                t["last_agy_review_num"] = review_num
+            t["updated_at"] = now_iso()
+
+        try:
+            found, _ = mutate_task(task_id, _record_agy)
+            if not found:
+                print(
+                    f"WARN agy first-check ledger update failed: task {task_id} no longer in ledger",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            print(
+                f"WARN agy first-check ledger update failed: {type(exc).__name__}: {_one_line(exc)}",
+                file=sys.stderr,
+            )
+
+        print("=== AGY FIRST-CHECK ===")
+        print(agy_text)
+        print(f"\n[review saved: {agy_log}]\n", flush=True)
     except Exception as exc:
-        print(f"WARN agy first-check skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return
-    print("=== AGY FIRST-CHECK ===")
-    print(agy_text)
-    print(f"\n[review saved: {agy_log}]\n", flush=True)
+        try:
+            print(f"WARN agy first-check skipped: {type(exc).__name__}: {_one_line(exc)}", file=sys.stderr)
+        except Exception:
+            pass
 
 
 def cmd_review(args: argparse.Namespace) -> None:
@@ -1475,14 +1537,17 @@ def cmd_review(args: argparse.Namespace) -> None:
     )
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    review_num = int(task.get("review_count", 0)) + 1
+    reserved = reserve_review_num(args.task_id)
+    if reserved is None:
+        sys.exit(f"Unknown task_id: {args.task_id} (removed from the ledger during review)")
+    review_num = reserved
     codex_log = LOGS_DIR / f"{args.task_id}-review-codex-{review_num}.md"
     cursor_log = LOGS_DIR / f"{args.task_id}-review-cursor-{review_num}.md"
 
     # agy first-check: runs blind, before any Codex job. Cursor alone is the Codex fallback, so no agy there.
     if need_codex:
         _agy_first_check_step(
-            args.task_id, task, wt, base, review_num, issue_line, brief_text, commits, status_short, extra_section
+            args.task_id, task, wt, base, review_num, issue_line, brief_text, extra_section
         )
 
     review_env = os.environ.copy()
@@ -1516,15 +1581,20 @@ def cmd_review(args: argparse.Namespace) -> None:
 
     if results:
         saved_logs = {name: str(path) for name, (_, path) in results.items()}
-        update_task_fields(
-            args.task_id,
-            {
-                "review_count": review_num,
-                "last_review_logs": saved_logs,
-                "last_review_log": saved_logs.get("codex") or next(iter(saved_logs.values())),
-                "updated_at": now_iso(),
-            },
-        )
+
+        def _record(t: dict) -> None:
+            # A concurrent review with a higher reserved number may have finished first:
+            # never roll review_count or the last-review pointers back to an older review.
+            prev = int(t.get("review_count", 0) or 0)
+            if review_num >= prev:
+                t["review_count"] = review_num
+                t["last_review_logs"] = saved_logs
+                t["last_review_log"] = saved_logs.get("codex") or next(iter(saved_logs.values()))
+            t["updated_at"] = now_iso()
+
+        found, _ = mutate_task(args.task_id, _record)
+        if not found:
+            print(f"WARN review not recorded: task {args.task_id} no longer in ledger", file=sys.stderr)
 
     if reviewer == "both":
         for name, label in (("codex", "CODEX REVIEW"), ("cursor", "CURSOR REVIEW")):
