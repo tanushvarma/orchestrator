@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# gemini-app: compile tools/gemini-app/{core,main}.swift into a cache dir keyed by the
+# sources' hash, then exec it. See tools/gemini-app/main.swift for commands. Needs macOS,
+# swiftc (Xcode command line tools) and Accessibility trust for the calling terminal.
+set -euo pipefail
+self="$(realpath "${BASH_SOURCE[0]}")"
+dir="$(dirname "$(dirname "$self")")/tools/gemini-app"
+srcs=("$dir/core.swift" "$dir/main.swift")
+for s in "${srcs[@]}"; do
+  [[ -f "$s" ]] || { echo "STOP: gemini-app source missing: $s"; exit 2; }
+done
+hash="$(cat "${srcs[@]}" | shasum -a 256 | cut -c1-16)"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/gemini-app"
+bin="$cache/gemini-app-$hash"
+if [[ ! -x "$bin" ]]; then
+  mkdir -p "$cache"
+  tmp="$(mktemp "$cache/build.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT INT TERM
+  if ! swiftc -O "${srcs[@]}" -o "$tmp" >&2; then
+    echo "STOP: gemini-app failed to compile"; exit 2
+  fi
+  mv -f "$tmp" "$bin"   # atomic, so concurrent callers never exec a half-written binary
+  trap - EXIT INT TERM
+fi
+exec "$bin" "$@"
