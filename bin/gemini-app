@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# gemini-app: compile tools/gemini-app/gemini-app.swift into a cache dir when the source is
+# newer than the cached binary, then exec it. See the source header for commands.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+src="$here/tools/gemini-app/gemini-app.swift"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/gemini-app"
+bin="$cache/gemini-app"
+if [[ ! -x "$bin" || "$src" -nt "$bin" ]]; then
+  mkdir -p "$cache"
+  tmp="$(mktemp "$cache/build.XXXXXX")"
+  if ! swiftc -O "$src" -o "$tmp" >&2; then
+    rm -f "$tmp"
+    echo "STOP: gemini-app failed to compile" ; exit 2
+  fi
+  mv -f "$tmp" "$bin"   # atomic, so concurrent callers never exec a half-written binary
+fi
+exec "$bin" "$@"
