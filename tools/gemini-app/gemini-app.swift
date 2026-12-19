@@ -9,7 +9,7 @@
 //   gemini-app read   --chat <name> <file>        write the last reply to <file>; 4 BUSY, 5 EMPTY
 //   gemini-app status --chat <name>               BUSY (4) / DONE (0) / EMPTY (5), writes nothing
 //   gemini-app models                             models and thinking levels the picker offers
-//   gemini-app set-model <name>  [--chat <name>]  pick a model (Auto, Helium, Neon, Carbon, ...)
+//   gemini-app set-model <name>  [--chat <name>]  pick a model (Auto, Helium, Neon; Carbon needs --allow-carbon)
 //   gemini-app set-effort <level> [--chat <name>] pick a thinking level (Low, Medium, High)
 //   gemini-app dump [--chat <name>]               structure of the open chat's last turn (debug)
 //
@@ -74,11 +74,13 @@ func axName(_ e: AXUIElement) -> String {
     let d = desc(e), i = ident(e)
     return role(e) + (d.isEmpty ? "" : " '\(d.prefix(40))'") + (i.isEmpty ? "" : " #\(i)")
 }
-@discardableResult func act(_ e: AXUIElement, _ a: String = "AXPress") -> Bool {
+/// Perform an AX action. The return code is advisory only: with the window minimised, AXPress
+/// reports kAXErrorFailure (-25200) yet the press takes effect, so callers verify by effect.
+func act(_ e: AXUIElement, _ a: String = "AXPress") {
     let label = "\(a) on \(axName(e))"
-    let ok = AXUIElementPerformAction(e, a as CFString) == .success
+    let rc = AXUIElementPerformAction(e, a as CFString)
+    if rc != .success && env["GEMINI_APP_DEBUG"] != nil { note("\(label): AX error \(rc.rawValue)") }
     guardFocus(label)
-    return ok
 }
 func setValue(_ e: AXUIElement, _ k: String, _ v: CFTypeRef) -> Bool {
     let ok = AXUIElementSetAttributeValue(e, k as CFString, v) == .success
@@ -174,7 +176,7 @@ func mainWindow() -> AXUIElement {
     if let w = find() { return w }
     // Reopening a closed window (File > Open App, or `open -g`) makes Gemini activate itself and
     // take the front, so the driver never does it. A minimised or hidden window is fine.
-    die("the Gemini window is closed (or showing login/onboarding); opening it would bring Gemini to the front. Open it once yourself and minimise or hide it (Cmd-M / Cmd-H) instead of closing it")
+    die("the Gemini window is closed (or showing login/onboarding); opening it would bring Gemini to the front. Open it once yourself and minimise it (Cmd-M) instead of closing it; see tools/gemini-app/TEST.md")
 }
 
 struct Conv {
@@ -251,7 +253,7 @@ func entry(_ name: String) -> Entry {
     if c.title != e["title"] { updateChat(name) { $0["title"] = c.title } }
     if !c.selected {
         act(c.el, "AXScrollToVisible")
-        guard act(c.el) else { die("could not press the sidebar row for '\(name)'") }
+        act(c.el)
         guard poll(10, { conv = conversations(w).first { $0.id == id }; return conv?.selected ?? false }) else {
             die("chat '\(name)' did not become selected")
         }
@@ -289,7 +291,7 @@ func send(_ w: AXUIElement, _ text: String) {
     guard !busy(items) else { die("chat is still generating a reply") }
     let b = sendButtons(items)
     guard b.count == 1 else { die("found \(b.count) send buttons") }
-    guard act(b[0]) else { die("pressing Send failed") }
+    act(b[0])
     // Sent once the box clears (a reply then starts streaming).
     guard poll(10, { boxText(composer(content(w))).isEmpty }) else { die("message box did not clear after Send") }
     print("SENT")
@@ -354,7 +356,7 @@ func newCmd(_ name: String, _ file: String) {
     let w = mainWindow()
     let before = Set(conversations(w).map { $0.id })
     guard let nb = content(w).first(where: { role($0) == "AXButton" && desc($0) == "New chat" }) else { die("New chat button not found") }
-    guard act(nb) else { die("pressing New chat failed") }
+    act(nb)
     guard poll(10, { !conversations(w).contains(where: { $0.selected }) && headings(content(w)).isEmpty }) else {
         die("New chat did not open an empty chat")
     }
@@ -390,7 +392,12 @@ func openModelPicker(_ w: AXUIElement) -> AXUIElement {
     guard let sel = content(w).first(where: { ident($0) == "tab_stop_model_selector" }) else { die("model selector not found") }
     act(sel)
     var p: AXUIElement?
-    guard poll(5, { p = popovers(w).first; return p != nil }) else { die("model menu did not open") }
+    guard poll(5, { p = popovers(w).first; return p != nil }) else {
+        if flag(w, "AXMinimized") {
+            die("the model menu is a popover and cannot open while the Gemini window is minimised (Gemini would have to come forward); run models/set-model/set-effort with the window hidden (Cmd-H) instead")
+        }
+        die("model menu did not open")
+    }
     return p!
 }
 func openEffort(_ w: AXUIElement, _ menu: AXUIElement) -> AXUIElement {
@@ -433,6 +440,8 @@ func matchOne(_ bs: [AXUIElement], _ want: String, _ what: String, _ w: AXUIElem
     return hits[0]
 }
 func setModelCmd(_ want: String, _ chat: String?) {
+    // Policy: Neon High for design/code jobs, Helium High for research; Carbon only on request.
+    if want.lowercased() == "carbon" && !allowCarbon { die("Carbon is not used by policy (Neon High for design/code, Helium High for research); pass --allow-carbon to override") }
     let w = chat.map { select($0) } ?? mainWindow()
     let m = openModelPicker(w)
     let b = matchOne(pickerButtons(m).filter { desc($0) != "Thinking level" }, want, "model", w)
@@ -477,6 +486,8 @@ let usage = "usage: gemini-app list | new|fill|send|ask|read --chat <name> <file
 guard let cmd = args.first else { die(usage) }
 args.removeFirst()
 var chat: String?
+let allowCarbon = args.contains("--allow-carbon")
+args.removeAll { $0 == "--allow-carbon" }
 if let i = args.firstIndex(of: "--chat") {
     guard i + 1 < args.count else { die("--chat needs a name") }
     chat = args[i + 1]
