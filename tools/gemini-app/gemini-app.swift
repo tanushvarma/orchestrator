@@ -299,22 +299,31 @@ func send(_ w: AXUIElement, _ text: String) {
 
 func firstLine(_ t: String) -> String { norm(String(trim(t).prefix(200))) }
 
-/// The last reply as Markdown-ish text: plain text areas, code blocks fenced with their language.
+/// The last reply as Markdown: the description of the reply's container group when present,
+/// otherwise its AXTextAreas (code areas fenced with their language) and AXStaticText. The reply ends at its
+/// action bar (Copy response) or the "Gemini is AI…" footer, which are never part of it.
+let FOOTER = "Gemini is AI and can make mistakes."
 func lastReply(_ items: [AXUIElement], _ h: Int) -> String {
     var out = ""
     var biggest = ""
     for e in items[(h + 1)...] {
         let r = role(e), d = desc(e)
-        if r == "AXHeading" { continue }
+        if r == "AXHeading" || ident(e) == "copy-button" || d == FOOTER || value(e) == FOOTER { break }
         if r == "AXGroup", d.count > biggest.count { biggest = d }
         if r == "AXTextArea" && d != "Ask Gemini" {
             let v = value(e)
             if trim(v).isEmpty { continue }
             out += d.isEmpty ? v + "\n\n" : "```" + d.lowercased() + "\n" + v + "\n```\n\n"
+        } else if r == "AXStaticText" {
+            let v = value(e).isEmpty ? d : value(e)
+            if !trim(v).isEmpty { out += v + "\n\n" }
         }
     }
-    let reply = trim(out)
-    return reply.isEmpty ? trim(biggest) : reply
+    // The reply's container group describes the whole reply as Markdown (code fences included);
+    // the text areas show embedded blocks only as U+FFFC placeholders. Prefer the group.
+    let joined = trim(out.replacingOccurrences(of: "\u{FFFC}", with: ""))
+    let md = trim(biggest)
+    return md.count >= joined.count ? md : joined
 }
 
 /// Index of the heading for the recorded prompt (the last heading), verified against the record.
@@ -387,15 +396,15 @@ func closePopovers(_ w: AXUIElement) {
 func pickerButtons(_ p: AXUIElement) -> [AXUIElement] {
     kids(p).flatMap { kids($0) }.filter { role($0) == "AXButton" }
 }
+let MODEL_BY_HAND = "the model menu is a popover and cannot open while the Gemini window is minimised (hiding the app does not help: measured 2026-12-18). Set the model and thinking level by hand in the Gemini app (policy: Neon High for design/code, Helium High for research)"
 func openModelPicker(_ w: AXUIElement) -> AXUIElement {
+    // Checked before touching anything: a press on the selector would do nothing but leave state behind.
+    if flag(w, "AXMinimized") { die(MODEL_BY_HAND) }
     closePopovers(w)
     guard let sel = content(w).first(where: { ident($0) == "tab_stop_model_selector" }) else { die("model selector not found") }
     act(sel)
     var p: AXUIElement?
     guard poll(5, { p = popovers(w).first; return p != nil }) else {
-        if flag(w, "AXMinimized") {
-            die("the model menu is a popover and cannot open while the Gemini window is minimised (Gemini would have to come forward); run models/set-model/set-effort with the window hidden (Cmd-H) instead")
-        }
         die("model menu did not open")
     }
     return p!

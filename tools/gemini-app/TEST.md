@@ -21,36 +21,65 @@ public text only.
 
 ## Activation measurements (action × window state → does Gemini come to the front?)
 
-| Action | Minimised | Hidden (Cmd-H) | Visible, in background | Closed |
-| --- | --- | --- | --- | --- |
-| reopen window (`File > Open App`, `open -g -b …`) | n/a | not measured | n/a | **YES**: Gemini activates itself |
-| `list` (read sidebar) | no | not measured | not measured | STOP (no window) |
-| sidebar select (AXPress row) | no; works, but AXPress returns -25200 | not measured | not measured | STOP |
-| `read` (select + read reply) | no; works (4208 chars) | not measured | not measured | STOP |
-| `status` (select + check) | no | not measured | not measured | STOP |
-| `fill` (set AXValue) | no; not yet confirmed to fill (run hit the old press-code check) | not measured | not measured | STOP |
-| `send` | no; not yet confirmed (box was empty) | not measured | not measured | STOP |
-| model menu (`models`, `set-model`, `set-effort`) | no, but **the popover does not open** while minimised | not measured | not measured | STOP |
-| un-minimise (set AXMinimized false) | no activation, but the window appears on screen | – | – | – |
+"Hidden" means the app was hidden through AX (`AXHidden = true` on the application element,
+the Cmd-H equivalent) while its window stayed minimised; un-minimising was not allowed.
+
+| Action | Minimised | Hidden (+ minimised) | Closed |
+| --- | --- | --- | --- |
+| reopen window (`File > Open App`, `open -g -b …`) | n/a | n/a | **YES**: Gemini activates itself |
+| hide app (`AXHidden = true`) | no | – | not measured |
+| `list` (read sidebar) | no | no | STOP (no window) |
+| sidebar select (AXPress row) | no; works, AXPress returns -25200 | no | STOP |
+| `read` (select + read reply) | no; works | no; works | STOP |
+| `status` | no | no | STOP |
+| `fill` (set AXValue) | no; fills (read back byte for byte) | no; fills | STOP |
+| `send` | no; sends (box empties, reply arrives) | no; sends | STOP |
+| model menu (`models`, `set-model`, `set-effort`) | no, but **the popover does not open** | no, but **the popover does not open** | STOP |
+| sidebar row context menu (AXShowMenu) | not measured | no; opens (Share, Pin, Rename, …, Delete), AXCancel closes it | – |
+| context menu → Delete | not measured | no activation, but **the app unhid itself and the main window left the AX tree** (closed state) | – |
+| un-minimise (set AXMinimized false) | no activation, but the window appears on screen | – | – |
 
 Notes:
 - With the window minimised, AXPress returns `kAXErrorFailure` (-25200) but the press takes
-  effect; the driver now verifies every press by its effect instead of the return code.
-- The model picker is an NSPopover; it does not open in a minimised window. The driver now
-  stops with that reason instead of a generic failure.
-- After the un-minimise measurement the window was closed (it still exists off-screen per
-  CGWindowList but is gone from the AX tree), so the hidden and visible-background columns,
-  and the end-to-end tests below, are pending a reopened window.
+  effect; the driver verifies every press by its effect instead of the return code.
+- The model picker is an NSPopover. It opens neither minimised nor hidden-and-minimised, so
+  `models`/`set-model`/`set-effort` stop up front with a message to set the model by hand.
+  The model state in the app was not changed by these tests.
+- Deleting a chat from the sidebar menu ends in the closed-window state (most likely a
+  confirmation alert that needs the window). The driver has no delete command; delete test chats
+  by hand.
+- Replies: the reply's container group carries the whole reply as Markdown (code fences
+  included); its text areas show embedded blocks only as U+FFFC placeholders, and short replies
+  are `AXStaticText`. `read` prefers the group and stops at the reply's action bar / footer.
 
-## End-to-end tests
+## End-to-end tests (window minimised, front-app monitor on every command)
 
-Pending (blocked: Gemini window closed; reopening it activates Gemini):
-- three chats via `new`, all in flight, `read` each and check the reply matches its prompt
-- lock contention: two `send`s at once
-- `fill` refusing a non-empty box
-- `read` on a busy chat returning 4
-- `set-model Neon` + `set-effort High`, confirmed by `models`
+Every line below ran under the monitor; all reported `gemini-activated=no`, front app
+`com.github.wez.wezterm` before and after, `windows=1 minimized=[true]`.
 
-Done:
-- `set-model Carbon` → `STOP: Carbon is not used by policy …`, exit 2 (no UI touched beyond the lock).
+- **fill refuses a non-empty box:** `fill --chat probe-b` on a box holding `me` (typed earlier,
+  not by the driver) → `STOP: message box already has text (2 chars)`, exit 2; the box was left alone.
+- **fill really fills:** `fill --chat t3-primes f.txt` → `FILLED 41 chars`; the box read back
+  byte-for-byte equal to the file. `send` → `SENT`, box empty afterwards; `read` 15 s later →
+  "A prime number is an integer greater than 1 whose only positive divisors are 1 and itself."
+- **read on a busy chat:** `read --chat probe-long` right after `send` → `BUSY`, exit 4; after
+  it finished, `read` → the two-sentence leap-year answer.
+- **three chats in parallel:** three `new` commands launched together (rainbow + Python snippet,
+  5 primes above 1000 + primality test, photosynthesis + houseplants). They queued on the lock
+  (`got UI lock after 3.3s` / `6.5s`), all three generated at once (two showed `In progress`
+  in the background), and `read` on each while busy returned 4. Once done, each reply matched
+  its own prompt; the rainbow reply kept its ```` ```python ```` fence and had no U+FFFC.
+  Gemini renamed them "Rainbow Physics and Code", "Prime Numbers and Testing",
+  "Photosynthesis and Houseplants"; the driver kept finding them by sidebar id.
+- **lock contention:** two `send`s at once (t3-primes, t3-photo follow-ups): one sent at once,
+  the other printed `waiting for UI lock` / `got UI lock after 3.5s` then `SENT`. Both replies
+  matched ("2003 …", "The parlor palm …").
+- **hidden:** with the app hidden, `list`, `status`, `read`, `fill`, `send`, `read` all worked
+  ("A rainbow is a multicolored optical phenomenon …"). `models` → `STOP` (popover).
+- `set-model Carbon` → `STOP: Carbon is not used by policy …`, exit 2.
 - With the window closed, every command stops with exit 2 and Gemini stays in the background.
+
+Not done: `set-model Neon` + `set-effort High` (the popover cannot open without un-minimising).
+Test chats left in the app (delete by hand): History of Printing, Solar System Planets,
+Rainbow Physics and Code, Prime Numbers and Testing, Photosynthesis and Houseplants
+(its Delete may still be pending in a confirmation alert).
