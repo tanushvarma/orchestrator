@@ -1,9 +1,34 @@
 # gemini-app: live measurements and test transcript
 
 Measured on 2026-12-18 against Gemini for Mac 1.156.8 (`com.google.GeminiMacOS`), with the
-terminal or Chrome frontmost. Every command ran under a monitor that samples the frontmost app
-every 0.1 s (`gemini-activated` = Gemini was frontmost at any sample). Test prompts are harmless
-public text only.
+terminal or Chrome frontmost. Test prompts are harmless public text only.
+
+## Visibility rule (no visible effect on the Mac)
+
+A Gemini app job must have no visible effect on the Mac, wherever the Gemini window is.
+
+- **Gate (exit 6).** Every command that talks to the app first needs the Gemini window
+  minimised (`AXMinimized` true) or the app hidden, and Gemini not frontmost. Otherwise it prints
+  `VISIBLE: Gemini window is on screen; minimise or hide it` and exits 6 without touching
+  anything; callers wait and retry. A window that is merely behind other windows, or on another
+  display or Space, counts as visible. If `AXMinimized` cannot be read, the window counts as
+  visible (fail closed).
+- **Guard on every write (exit 2).** Each AX write (press, scroll-to-visible, set the message
+  box) runs inside `UIGuard` (`core.swift`): Gemini front (NSWorkspace with the run loop pumped,
+  plus the system-wide `AXFocusedApplication`), Gemini hidden, the window's `AXMinimized`, and
+  the window count are read before the write and for 0.5 s after it. Any change from the gate's
+  reading stops the command at once (`STOP: … touching nothing further`, exit 2). The driver never
+  tries to undo a change: re-activating the previous app or re-minimising would itself be visible.
+  A switch between two other apps (the user changing apps) is not counted as a change.
+- **Never:** `open`, activate, unhide, unminimise, raise, AXShowMenu, popovers (model menu),
+  the sidebar toggle, closing, reopening or deleting. A closed window stops the command.
+- **Model and thinking level are set by hand.** The model menu is a popover that only opens on a
+  visible window, so `set-model`/`set-effort` always stop; `models` only reads the selector's
+  label.
+- **Tests never touch the screen.** The gate and the guard are unit tested with a fake state
+  source (`tests/gemini_app_selftest.swift`); no test activates, opens or shows any app. Live
+  tests run only with Gemini already minimised, and the VISIBLE branch is never live tested (that
+  would need the window on screen).
 
 ## Unknowns from the brief
 
@@ -20,6 +45,9 @@ public text only.
    the title it last saw.
 
 ## Activation measurements (action × window state → does Gemini come to the front?)
+
+Historical: these were measured before the visibility rule. The driver now only does the
+"Minimised" and "Hidden" column actions marked "no" below, and never the model menu or row menu.
 
 "Hidden" means the app was hidden through AX (`AXHidden = true` on the application element,
 the Cmd-H equivalent) while its window stayed minimised; un-minimising was not allowed.
@@ -52,7 +80,38 @@ Notes:
   included); its text areas show embedded blocks only as U+FFFC placeholders, and short replies
   are `AXStaticText`. `read` prefers the group and stops at the reply's action bar / footer.
 
-## End-to-end tests (window minimised, front-app monitor on every command)
+## End-to-end tests, visibility-rule build (2026-12-18, window minimised throughout)
+
+Before the run a read-only probe showed `hidden=false active=false front=wezterm`, one window,
+`AXMinimized=true`. A read-only monitor sampled the front app, Gemini active/hidden, window count
+and `AXMinimized` every 0.1 s for the whole run (1259 samples): Gemini was never active, the
+window stayed minimised, one window throughout. The only change (terminal → Chrome) was the user
+switching apps while no driver command was running.
+
+- `list` → sidebar rows, exit 0. `models` → `current: Helium High` (read from the selector
+  label; menu not opened).
+- **3 chats in parallel, shared-prefix prompts (refs):** three `new` at once, prompts sharing a
+  ~230-char prefix and differing only in the last word (France / Japan / Kenya). They queued on
+  the lock (`got UI lock after 4.5s` / `8.8s`), each `FILLED` + `SENT (ref <hex>)`; Gemini titled
+  all three with the same truncated prefix, the driver kept them apart by sidebar id. `status`
+  → `DONE` ×3; `read` → "The capital of France is Paris …", "… Japan is Tokyo …",
+  "… Kenya is Nairobi …", each matching its own prompt.
+- **Lock contention + busy read:** two `ask`s at once (v-1, v-2 follow-ups that share the
+  first turn's prefix): one sent at once, the other `waiting for UI lock` → `got UI lock after
+  5.7s` → `SENT`. `read` on both right after → `BUSY`, exit 4. A minute later `read` → 1515 and
+  1638 chars, a history of Paris and of Tokyo; the earlier two-sentence turns were not returned.
+- **Markdown headings in a reply:** `ask --chat v-3` "a short guide about brewing green tea with
+  two `## ` sections" → `read` 1037 chars with both `## Preparing Water and Leaves` and
+  `## Steeping and Serving` inside the reply (reply headings are not AXHeadings; the reply was
+  not cut at them).
+- **VISIBLE gate:** verified by reading state only (the window was not moved to test it). Every
+  command above passed the gate on `minimised=true`; the visible, unreadable and
+  Gemini-frontmost cases are covered by the unit tests.
+- `set-model Neon` → `STOP: the driver cannot change the model …`, exit 2, before the lock.
+
+Test chats left in the app (delete by hand): the three geography-quiz chats (v-1, v-2, v-3).
+
+## End-to-end tests, earlier build (window minimised, front-app monitor on every command)
 
 Every line below ran under the monitor; all reported `gemini-activated=no`, front app
 `com.github.wez.wezterm` before and after, `windows=1 minimized=[true]`.

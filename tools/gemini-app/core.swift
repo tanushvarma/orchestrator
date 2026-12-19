@@ -1,0 +1,255 @@
+// gemini-app core: the pure logic of the driver (argument parsing, model policy, the visibility
+// gate and write guard, prompt refs, sidebar labels, transcript parsing). Foundation only, no Accessibility calls, so it is unit
+// tested on its own by tests/gemini_app_selftest.swift. main.swift holds the AX layer.
+import Foundation
+
+let EXIT_STOP: Int32 = 2, EXIT_BUSY: Int32 = 4, EXIT_EMPTY: Int32 = 5, EXIT_VISIBLE: Int32 = 6
+
+func trim(_ t: String) -> String { t.trimmingCharacters(in: .whitespacesAndNewlines) }
+func norm(_ t: String) -> String { trim(t).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") }
+/// CRLF and lone CR become LF: the message box stores LF only, so files are compared after this.
+func normalizeNewlines(_ t: String) -> String {
+    t.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+}
+func firstLine(_ t: String) -> String { norm(String(trim(t).prefix(200))) }
+
+// MARK: - Arguments
+
+struct Invocation: Equatable {
+    var cmd: String
+    var chat: String?
+    var allowCarbon = false
+    var args: [String] = []
+}
+struct UsageError: Error, Equatable { let message: String }
+
+let USAGE = "usage: gemini-app list | new|fill|send|ask|read --chat <name> <file> | status --chat <name> | models | set-model <name> [--allow-carbon] | set-effort <level> | dump [--chat <name>]"
+
+/// Parse and validate the whole command line before anything touches the lock or the app.
+func parseArgs(_ argv: [String]) throws -> Invocation {
+    guard let cmd = argv.first else { throw UsageError(message: USAGE) }
+    var inv = Invocation(cmd: cmd)
+    var i = 1
+    while i < argv.count {
+        let a = argv[i]
+        switch a {
+        case "--chat":
+            guard inv.chat == nil else { throw UsageError(message: "--chat given twice") }
+            guard i + 1 < argv.count, !argv[i + 1].hasPrefix("--"), !trim(argv[i + 1]).isEmpty else {
+                throw UsageError(message: "--chat needs a name")
+            }
+            inv.chat = argv[i + 1]; i += 2; continue
+        case "--allow-carbon":
+            inv.allowCarbon = true
+        default:
+            if a.hasPrefix("--") { throw UsageError(message: "unknown option \(a)") }
+            inv.args.append(a)
+        }
+        i += 1
+    }
+    // (chat: required / optional / forbidden, positional count, positional name)
+    let spec: [String: (chat: String, n: Int, what: String)] = [
+        "list": ("no", 0, ""), "models": ("no", 0, ""),
+        "new": ("yes", 1, "<file>"), "fill": ("yes", 1, "<file>"), "send": ("yes", 1, "<file>"),
+        "ask": ("yes", 1, "<file>"), "read": ("yes", 1, "<outfile>"), "status": ("yes", 0, ""),
+        "set-model": ("no", 1, "<model>"), "set-effort": ("no", 1, "<level>"), "dump": ("opt", 0, ""),
+    ]
+    guard let s = spec[cmd] else { throw UsageError(message: USAGE) }
+    if s.chat == "yes" && inv.chat == nil { throw UsageError(message: "\(cmd) needs --chat <name>") }
+    if s.chat == "no" && inv.chat != nil { throw UsageError(message: "\(cmd) takes no --chat") }
+    if inv.args.count != s.n {
+        throw UsageError(message: s.n == 0 ? "\(cmd) takes no arguments" : "\(cmd) needs exactly one \(s.what)")
+    }
+    if inv.allowCarbon && cmd != "set-model" { throw UsageError(message: "--allow-carbon only applies to set-model") }
+    if cmd == "set-model", let why = carbonRefusal(inv.args[0], allow: inv.allowCarbon) { throw UsageError(message: why) }
+    return inv
+}
+
+// MARK: - Model policy
+
+/// Policy: Neon High for design/code jobs, Helium High for research; Carbon only with --allow-carbon.
+let CARBON_POLICY = "Carbon is not used by policy (Neon High for design/code, Helium High for research); pass --allow-carbon to override"
+func carbonRefusal(_ label: String, allow: Bool) -> String? {
+    (!allow && label.lowercased().contains("carbon")) ? CARBON_POLICY : nil
+}
+/// The model menu is a popover: it does not open while the window is minimised or the app hidden
+/// (measured 2026-12-18), and the driver never acts on a visible window, so models are set by hand.
+let MODEL_BY_HAND = "the driver cannot change the model: the model menu only opens on a visible Gemini window, and the driver never acts on a visible window. Set the model and thinking level by hand in the Gemini app (policy: Neon High for design/code, Helium High for research), then minimise it"
+
+// MARK: - Visibility gate and write guard
+
+/// What the user could see of Gemini at one moment. nil = the value could not be read.
+struct UIState: Equatable, CustomStringConvertible {
+    var geminiFront: Bool   // Gemini is the frontmost / focused app
+    var hidden: Bool        // the app is hidden (Cmd-H)
+    var minimised: Bool?    // the main window's AXMinimized
+    var windows: Int?       // number of Gemini windows
+    var description: String {
+        "front=\(geminiFront) hidden=\(hidden) minimised=\(minimised.map(String.init) ?? "unreadable") windows=\(windows.map(String.init) ?? "unreadable")"
+    }
+}
+let VISIBLE_MSG = "VISIBLE: Gemini window is on screen; minimise or hide it"
+/// The driver only acts when nothing of Gemini can be on screen: the window is minimised or the
+/// app hidden, and Gemini is not the front app. An unreadable AXMinimized counts as visible.
+func offScreen(_ s: UIState) -> Bool { !s.geminiFront && (s.hidden || s.minimised == true) }
+
+enum GuardStop: Error, Equatable {
+    case visible             // the gate failed: exit 6, nothing was touched
+    case changed(String)     // the state moved around a write: exit 2, touch nothing further
+}
+
+/// Runs every UI write between two looks at the UI state. The state source and the wait are
+/// injected, so the logic is unit tested with a fake source (tests/gemini_app_selftest.swift).
+/// It never tries to undo a change (re-activating or re-minimising would itself be visible); it
+/// only stops.
+final class UIGuard {
+    let observe: () -> UIState
+    let wait: (Double) -> Void
+    let settle: Double, step: Double
+    private(set) var baseline: UIState?
+    init(observe: @escaping () -> UIState, wait: @escaping (Double) -> Void, settle: Double = 0.5, step: Double = 0.05) {
+        self.observe = observe; self.wait = wait; self.settle = settle; self.step = step
+    }
+    /// The visibility gate, once per command before the first write.
+    func gate() throws {
+        let s = observe()
+        guard offScreen(s) else { throw GuardStop.visible }
+        baseline = s
+    }
+    private func check(_ when: String, _ what: String) throws {
+        guard let b = baseline else { throw GuardStop.changed("no visibility gate before '\(what)'") }
+        let s = observe()
+        if s != b || !offScreen(s) { throw GuardStop.changed("\(when) '\(what)': Gemini state \(b) -> \(s)") }
+    }
+    /// Check, write, then keep checking for `settle` seconds (activation can land late).
+    func write<T>(_ what: String, _ body: () -> T) throws -> T {
+        try check("before", what)
+        let r = body()
+        var t = 0.0
+        repeat {
+            try check("after", what)
+            wait(step); t += step
+        } while t < settle
+        try check("after", what)
+        return r
+    }
+}
+
+// MARK: - Prompt refs
+
+/// Every prompt the driver sends ends with a ref line, so `read`/`status` can tell this turn's
+/// reply from an earlier one even when prompts share a long prefix.
+func makeNonce() -> String { String(format: "%08x", UInt32.random(in: 0...UInt32.max)) }
+func refLine(_ nonce: String) -> String { "[ref:\(nonce)]" }
+func tagged(_ text: String, _ nonce: String) -> String {
+    trim(normalizeNewlines(text)) + "\n\n" + refLine(nonce)
+}
+func headingHasRef(_ heading: String, _ nonce: String) -> Bool {
+    trim(heading).hasSuffix(refLine(nonce))
+}
+/// Same message-box text, ignoring line-ending style and surrounding whitespace.
+func sameText(_ a: String, _ b: String) -> Bool { trim(normalizeNewlines(a)) == trim(normalizeNewlines(b)) }
+
+// MARK: - Sidebar labels
+
+/// Status words Gemini appends to a sidebar row's label ("<title>, Pinned").
+let ROW_SUFFIXES = ["Pinned", "Ready", "In progress", "Working", "Generating", "Responding", "Thinking", "Unread", "New"]
+let BUSY_TAGS: Set<String> = ["In progress", "Working", "Generating", "Responding", "Thinking"]
+func parseLabel(_ label: String) -> (title: String, tags: [String]) {
+    var parts = label.components(separatedBy: ", ")
+    var tags: [String] = []
+    while parts.count > 1, ROW_SUFFIXES.contains(parts.last!) { tags.insert(parts.removeLast(), at: 0) }
+    return (parts.joined(separator: ", "), tags)
+}
+
+// MARK: - Buttons
+
+func isStopButton(role: String, ident: String, desc: String) -> Bool {
+    role == "AXButton" && (ident == "stop_button" || desc == "Stop response")
+}
+func isSendButton(role: String, ident: String, desc: String, enabled: Bool) -> Bool {
+    role == "AXButton" && enabled && (ident == "send_button" || desc == "Submit")
+}
+
+// MARK: - Transcript
+
+/// One accessibility element, flattened depth-first (`depth` from the window). `ref` indexes the
+/// caller's element array so AX code can act on a node found here.
+struct Node {
+    var role = "", subrole = "", desc = "", value = "", ident = ""
+    var depth = 0
+    var ref = 0
+}
+struct Turn: Equatable {
+    var prompt: String     // the prompt heading's text (full prompt, ref line included)
+    var reply: String      // Markdown of the reply rows, "" while nothing has rendered
+    var finished: Bool     // the reply's action bar (Copy response) is shown
+}
+
+let FOOTER = "Gemini is AI and can make mistakes."
+/// Labels of UI pieces that can sit inside a reply row but are never reply text.
+let CHROME = ["Show thinking", "Hide thinking", "Sources", "Copy code", "Copy", "Good response", "Bad response",
+              "Regenerate", "Copy response", "More actions", FOOTER]
+
+/// The chat transcript is a table: one AXRow per prompt, reply or footer. A prompt row's hosting
+/// view has an AXHeading as a direct child; reply rows follow it until the next prompt row. Reply
+/// text is each direct child's description (Gemini puts the reply's Markdown there, code fences
+/// included), or its value, skipping buttons (thinking bubble, Sources) and the action bar.
+/// Markdown headings inside a reply are part of that description, never separate AXHeadings.
+func parseTranscript(_ nodes: [Node]) -> [Turn] {
+    var turns: [Turn] = []
+    var i = 0
+    while i < nodes.count {
+        guard nodes[i].role == "AXRow" else { i += 1; continue }
+        let d = nodes[i].depth
+        var end = i + 1
+        while end < nodes.count, nodes[end].depth > d { end += 1 }
+        let row = Array(nodes[(i + 1)..<end])
+        i = end
+        // Direct children of the row's content view: the shallowest depth under the hosting view.
+        guard let host = row.first(where: { $0.subrole == "AXHostingView" }) ?? row.first else { continue }
+        var top: [(Node, [Node])] = []   // child and its subtree
+        var j = 0
+        while j < row.count {
+            if row[j].depth == host.depth + 1 {
+                var k = j + 1
+                while k < row.count, row[k].depth > row[j].depth { k += 1 }
+                top.append((row[j], Array(row[(j + 1)..<k])))
+                j = k
+            } else { j += 1 }
+        }
+        if let h = top.first(where: { $0.0.role == "AXHeading" }) {
+            turns.append(Turn(prompt: h.0.desc.isEmpty ? h.0.value : h.0.desc, reply: "", finished: false))
+            continue
+        }
+        guard !turns.isEmpty else { continue }
+        for (n, sub) in top {
+            if n.desc == FOOTER || n.value == FOOTER { continue }
+            if n.role == "AXButton" { continue }
+            if sub.contains(where: { $0.ident == "copy-button" }) || n.ident == "copy-button" {
+                turns[turns.count - 1].finished = true
+                continue
+            }
+            var text = n.desc.isEmpty ? n.value : n.desc
+            if text.isEmpty {
+                // No label on the container: join its text-bearing descendants.
+                text = sub.filter { ["AXStaticText", "AXTextArea"].contains($0.role) }
+                    .map { $0.value.isEmpty ? $0.desc : $0.value }.filter { !trim($0).isEmpty }
+                    .joined(separator: "\n\n")
+            }
+            text = trim(text.replacingOccurrences(of: "\u{FFFC}", with: ""))
+            if text.isEmpty || CHROME.contains(text) { continue }
+            let r = turns[turns.count - 1].reply
+            turns[turns.count - 1].reply = r.isEmpty ? text : r + "\n\n" + text
+        }
+    }
+    return turns
+}
+
+/// Short replies that are Gemini's own error or limit messages, not an answer.
+let ERROR_REPLIES = ["something went wrong", "you've reached your", "you have reached your", "usage limit",
+                     "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process"]
+func errorReply(_ reply: String) -> Bool {
+    let r = reply.lowercased()
+    return reply.count < 400 && ERROR_REPLIES.contains { r.contains($0) }
+}
