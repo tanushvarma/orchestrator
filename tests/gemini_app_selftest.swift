@@ -135,5 +135,12 @@ check(parseTranscript(n2).first?.reply == "Part one \n\nPart two", "joined desce
 // Error replies
 check(errorReply("Something went wrong. Try again later."), "error reply detected")
 check(!errorReply(String(repeating: "Prime numbers are interesting. ", count: 30) + "try again later"), "long replies are not errors")
+// Generic failure replies seen 2026-12-20.
+check(errorReply("I seem to be encountering an error. Can I try something else for you?"), "encountering-an-error reply detected")
+check(errorReply("I encountered an error doing what you asked. Could you try again?"), "encountered-an-error reply detected")
+check(errorReply("I'm having a hard time fulfilling your request. Can I help you with something else instead?"), "hard-time reply detected")
+let longAnswer = String(repeating: "A rounding error can creep into floating point sums. ", count: 8)
+    + "If the totals disagree, could you try again with exact arithmetic? I encountered an error like this before."
+check(longAnswer.count >= 400 && !errorReply(longAnswer), "long answer mentioning error and try again is not an error")
 
 if failures == 0 { print("OK") } else { print("\(failures) failures"); exit(1) }

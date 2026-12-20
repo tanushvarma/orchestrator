@@ -248,7 +248,8 @@ func parseTranscript(_ nodes: [Node]) -> [Turn] {
 
 /// Short replies that are Gemini's own error or limit messages, not an answer.
 let ERROR_REPLIES = ["something went wrong", "you've reached your", "you have reached your", "usage limit",
-                     "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process"]
+                     "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process",
+                     "encountered an error", "encountering an error", "could you try again", "can i try something else"]
 func errorReply(_ reply: String) -> Bool {
     let r = reply.lowercased()
     return reply.count < 400 && ERROR_REPLIES.contains { r.contains($0) }
