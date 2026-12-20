@@ -247,10 +247,20 @@ func parseTranscript(_ nodes: [Node]) -> [Turn] {
 }
 
 /// Short replies that are Gemini's own error or limit messages, not an answer.
+/// ERROR_REPLIES match anywhere in the reply; ERROR_OPENINGS are Gemini's first-person failure
+/// templates and match only at the start, so an answer that merely mentions an error is not one.
 let ERROR_REPLIES = ["something went wrong", "you've reached your", "you have reached your", "usage limit",
-                     "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process",
-                     "encountered an error", "encountering an error", "could you try again", "can i try something else"]
+                     "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process"]
+let ERROR_OPENINGS = ["i encountered an error", "i seem to be encountering an error", "i encountered an unexpected error"]
+/// Lowercased, trimmed, curly apostrophes (U+2019) folded to '.
+func normalisedReply(_ reply: String) -> String {
+    reply.lowercased().replacingOccurrences(of: "\u{2019}", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+/// Every error phrase the reply matches (length guard not applied).
+func errorPhrases(_ reply: String) -> [String] {
+    let r = normalisedReply(reply)
+    return ERROR_REPLIES.filter { r.contains($0) } + ERROR_OPENINGS.filter { r.hasPrefix($0) }
+}
 func errorReply(_ reply: String) -> Bool {
-    let r = reply.lowercased()
-    return reply.count < 400 && ERROR_REPLIES.contains { r.contains($0) }
+    reply.count < 400 && !errorPhrases(reply).isEmpty
 }

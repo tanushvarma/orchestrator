@@ -135,10 +135,50 @@ check(parseTranscript(n2).first?.reply == "Part one \n\nPart two", "joined desce
 // Error replies
 check(errorReply("Something went wrong. Try again later."), "error reply detected")
 check(!errorReply(String(repeating: "Prime numbers are interesting. ", count: 30) + "try again later"), "long replies are not errors")
-// Generic failure replies seen 2026-12-20.
-check(errorReply("I seem to be encountering an error. Can I try something else for you?"), "encountering-an-error reply detected")
-check(errorReply("I encountered an error doing what you asked. Could you try again?"), "encountered-an-error reply detected")
-check(errorReply("I'm having a hard time fulfilling your request. Can I help you with something else instead?"), "hard-time reply detected")
+// Each phrase has one isolated positive that matches exactly that phrase.
+let isolated: [String: String] = [
+    "something went wrong": "Something went wrong.",
+    "you've reached your": "You've reached your daily cap.",
+    "you have reached your": "You have reached your cap for today.",
+    "usage limit": "Usage limit hit.",
+    "limit reached": "Limit reached.",
+    "try again later": "Please try again later.",
+    "i'm having a hard time fulfilling": "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "unable to process": "Unable to process.",
+    "i encountered an error": "I encountered an error doing what you asked. Could you try again?",
+    "i seem to be encountering an error": "I seem to be encountering an error. Can I try something else for you?",
+    "i encountered an unexpected error": "I encountered an unexpected error.",
+]
+check(Set(isolated.keys) == Set(ERROR_REPLIES + ERROR_OPENINGS), "every error phrase has an isolated fixture")
+for (phrase, text) in isolated {
+    check(errorPhrases(text) == [phrase], "'\(text)' matches exactly '\(phrase)', got \(errorPhrases(text))")
+    check(errorReply(text), "isolated error reply detected: \(text)")
+}
+// Real replies seen 2026-12-20, straight and curly apostrophes.
+let realReplies = ["I seem to be encountering an error. Can I try something else for you?",
+                   "I encountered an error doing what you asked. Could you try again?",
+                   "I'm having a hard time fulfilling your request. Can I help you with something else instead?"]
+for text in realReplies {
+    check(errorReply(text), "real error reply detected: \(text)")
+    let curly = text.replacingOccurrences(of: "'", with: "\u{2019}")
+    check(errorReply(curly), "curly-apostrophe error reply detected: \(curly)")
+    check(errorReply("  \n" + text), "leading whitespace does not hide an error opening")
+}
+check(errorReply("You\u{2019}ve reached your limit."), "curly apostrophe in a substring phrase")
+// Short legitimate answers that mention errors are not errors.
+for text in ["The importer encountered an error on line 7 because the CSV header is missing.",
+             "If that fails, could you try again with --verbose?",
+             "Can I try something else for you? Here are three more examples.",
+             "When I encountered an error like this, clearing the cache fixed it.",
+             "The build is encountering an error in the linker step."] {
+    check(text.count < 400 && !errorReply(text), "short legitimate answer is not an error: \(text)")
+}
+// Length boundary: under 400 chars is checked, 400 or more is an answer.
+let opening = "I encountered an error doing what you asked."
+let at399 = opening + String(repeating: " x", count: (399 - opening.count) / 2) + (((399 - opening.count) % 2 == 1) ? "." : "")
+let at400 = at399 + "."
+check(at399.count == 399 && errorReply(at399), "399-char error reply detected")
+check(at400.count == 400 && !errorReply(at400), "400-char reply is not an error")
 let longAnswer = String(repeating: "A rounding error can creep into floating point sums. ", count: 8)
     + "If the totals disagree, could you try again with exact arithmetic? I encountered an error like this before."
 check(longAnswer.count >= 400 && !errorReply(longAnswer), "long answer mentioning error and try again is not an error")
