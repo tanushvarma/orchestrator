@@ -65,6 +65,46 @@ func parseArgs(_ argv: [String]) throws -> Invocation {
     return inv
 }
 
+// MARK: - Tree walk
+
+/// Limits for walking the AX tree. Gemini's tree has been seen to loop back on itself (a crash
+/// at recursion depth 130,511 on 2026-12-20), so walks are iterative, skip elements already seen
+/// and stop with a clear message at these caps instead of overflowing the stack.
+let WALK_MAX_DEPTH = 80, WALK_MAX_NODES = 200_000
+struct WalkLimit: Error, Equatable {
+    let message: String
+}
+/// Iterative depth-first pre-order walk from `root` (depth 0). `visit` sees each node once, by
+/// `id`, with its depth, and returns the children to descend into ([] prunes the subtree); a node
+/// reached again (a cycle or a shared child) is not visited again. Throws WalkLimit when a node
+/// lies deeper than `maxDepth` or more than `maxNodes` nodes would be visited.
+func depthFirst<T, K: Hashable>(_ root: T, id: (T) -> K, maxDepth: Int = WALK_MAX_DEPTH, maxNodes: Int = WALK_MAX_NODES,
+                                visit: (T, Int) -> [T]) throws {
+    var stack: [(node: T, depth: Int)] = [(root, 0)]
+    var seen = Set<K>()
+    while let (n, d) = stack.popLast() {
+        guard seen.insert(id(n)).inserted else { continue }
+        if d > maxDepth {
+            throw WalkLimit(message: "the Gemini accessibility tree is deeper than \(maxDepth) levels; touching nothing further")
+        }
+        if seen.count > maxNodes {
+            throw WalkLimit(message: "the Gemini accessibility tree has over \(maxNodes) elements; touching nothing further")
+        }
+        for c in visit(n, d).reversed() { stack.append((c, d + 1)) }
+    }
+}
+/// Every node under `root` in depth-first pre-order; `skip` prunes a subtree (the node itself is
+/// still listed).
+func walkTree<T, K: Hashable>(_ root: T, id: (T) -> K, children: (T) -> [T], skip: (T) -> Bool = { _ in false },
+                              maxDepth: Int = WALK_MAX_DEPTH, maxNodes: Int = WALK_MAX_NODES) throws -> [T] {
+    var out: [T] = []
+    try depthFirst(root, id: id, maxDepth: maxDepth, maxNodes: maxNodes) { n, _ in
+        out.append(n)
+        return skip(n) ? [] : children(n)
+    }
+    return out
+}
+
 // MARK: - Model policy
 
 /// Policy: Neon High for design/code jobs, Helium High for research; Carbon only with --allow-carbon.
@@ -247,9 +287,20 @@ func parseTranscript(_ nodes: [Node]) -> [Turn] {
 }
 
 /// Short replies that are Gemini's own error or limit messages, not an answer.
+/// ERROR_REPLIES match anywhere in the reply; ERROR_OPENINGS are Gemini's first-person failure
+/// templates and match only at the start, so an answer that merely mentions an error is not one.
 let ERROR_REPLIES = ["something went wrong", "you've reached your", "you have reached your", "usage limit",
                      "limit reached", "try again later", "i'm having a hard time fulfilling", "unable to process"]
+let ERROR_OPENINGS = ["i encountered an error", "i seem to be encountering an error", "i encountered an unexpected error"]
+/// Lowercased, trimmed, curly apostrophes (U+2019) folded to '.
+func normalisedReply(_ reply: String) -> String {
+    reply.lowercased().replacingOccurrences(of: "\u{2019}", with: "'").trimmingCharacters(in: .whitespacesAndNewlines)
+}
+/// Every error phrase the reply matches (length guard not applied).
+func errorPhrases(_ reply: String) -> [String] {
+    let r = normalisedReply(reply)
+    return ERROR_REPLIES.filter { r.contains($0) } + ERROR_OPENINGS.filter { r.hasPrefix($0) }
+}
 func errorReply(_ reply: String) -> Bool {
-    let r = reply.lowercased()
-    return reply.count < 400 && ERROR_REPLIES.contains { r.contains($0) }
+    reply.count < 400 && !errorPhrases(reply).isEmpty
 }

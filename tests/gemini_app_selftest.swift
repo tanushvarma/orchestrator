@@ -135,5 +135,83 @@ check(parseTranscript(n2).first?.reply == "Part one \n\nPart two", "joined desce
 // Error replies
 check(errorReply("Something went wrong. Try again later."), "error reply detected")
 check(!errorReply(String(repeating: "Prime numbers are interesting. ", count: 30) + "try again later"), "long replies are not errors")
+// Each phrase has one isolated positive that matches exactly that phrase.
+let isolated: [String: String] = [
+    "something went wrong": "Something went wrong.",
+    "you've reached your": "You've reached your daily cap.",
+    "you have reached your": "You have reached your cap for today.",
+    "usage limit": "Usage limit hit.",
+    "limit reached": "Limit reached.",
+    "try again later": "Please try again later.",
+    "i'm having a hard time fulfilling": "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "unable to process": "Unable to process.",
+    "i encountered an error": "I encountered an error doing what you asked. Could you try again?",
+    "i seem to be encountering an error": "I seem to be encountering an error. Can I try something else for you?",
+    "i encountered an unexpected error": "I encountered an unexpected error.",
+]
+check(Set(isolated.keys) == Set(ERROR_REPLIES + ERROR_OPENINGS), "every error phrase has an isolated fixture")
+for (phrase, text) in isolated {
+    check(errorPhrases(text) == [phrase], "'\(text)' matches exactly '\(phrase)', got \(errorPhrases(text))")
+    check(errorReply(text), "isolated error reply detected: \(text)")
+}
+// Real replies seen 2026-12-20, straight and curly apostrophes.
+let realReplies = ["I seem to be encountering an error. Can I try something else for you?",
+                   "I encountered an error doing what you asked. Could you try again?",
+                   "I'm having a hard time fulfilling your request. Can I help you with something else instead?"]
+for text in realReplies {
+    check(errorReply(text), "real error reply detected: \(text)")
+    let curly = text.replacingOccurrences(of: "'", with: "\u{2019}")
+    check(errorReply(curly), "curly-apostrophe error reply detected: \(curly)")
+    check(errorReply("  \n" + text), "leading whitespace does not hide an error opening")
+}
+check(errorReply("You\u{2019}ve reached your limit."), "curly apostrophe in a substring phrase")
+// Short legitimate answers that mention errors are not errors.
+for text in ["The importer encountered an error on line 7 because the CSV header is missing.",
+             "If that fails, could you try again with --verbose?",
+             "Can I try something else for you? Here are three more examples.",
+             "When I encountered an error like this, clearing the cache fixed it.",
+             "The build is encountering an error in the linker step."] {
+    check(text.count < 400 && !errorReply(text), "short legitimate answer is not an error: \(text)")
+}
+// Length boundary: under 400 chars is checked, 400 or more is an answer.
+let opening = "I encountered an error doing what you asked."
+let at399 = opening + String(repeating: " x", count: (399 - opening.count) / 2) + (((399 - opening.count) % 2 == 1) ? "." : "")
+let at400 = at399 + "."
+check(at399.count == 399 && errorReply(at399), "399-char error reply detected")
+check(at400.count == 400 && !errorReply(at400), "400-char reply is not an error")
+let longAnswer = String(repeating: "A rounding error can creep into floating point sums. ", count: 8)
+    + "If the totals disagree, could you try again with exact arithmetic? I encountered an error like this before."
+check(longAnswer.count >= 400 && !errorReply(longAnswer), "long answer mentioning error and try again is not an error")
+
+// Tree walk: iterative, cycle-safe, capped. Fake trees are Int nodes with a children function.
+func walked(_ tree: [Int: [Int]], skip: (Int) -> Bool = { _ in false }, maxDepth: Int = WALK_MAX_DEPTH,
+            maxNodes: Int = WALK_MAX_NODES) -> Result<[Int], WalkLimit> {
+    Result { try walkTree(0, id: { $0 }, children: { tree[$0] ?? [] }, skip: skip, maxDepth: maxDepth, maxNodes: maxNodes) }
+        .mapError { $0 as! WalkLimit }
+}
+let plain: [Int: [Int]] = [0: [1, 4], 1: [2, 3], 4: [5]]
+check(try! walked(plain).get() == [0, 1, 2, 3, 4, 5], "walk is depth-first pre-order")
+check(try! walked(plain, skip: { $0 == 1 }).get() == [0, 1, 4, 5], "skip prunes the subtree but keeps the node")
+var depths: [Int: Int] = [:]
+try! depthFirst(0, id: { $0 }) { n, d in depths[n] = d; return plain[n] ?? [] }
+check(depths == [0: 0, 1: 1, 2: 2, 3: 2, 4: 1, 5: 2], "depths are counted from the root")
+// A cycle back to the root and to an ancestor, plus a shared child: each node once.
+let cyclic: [Int: [Int]] = [0: [1, 3], 1: [2], 2: [0, 1, 3], 3: [0]]
+check(try! walked(cyclic).get() == [0, 1, 2, 3], "a cycle is walked once")
+check(try! walked([0: [0]]).get() == [0], "a self-loop is walked once")
+// A very deep chain: no stack overflow without caps, a clear stop with them.
+let chainLength = 1_000_000
+let deep = Result { try walkTree(0, id: { $0 }, children: { $0 < chainLength ? [$0 + 1] : [] }, maxDepth: .max, maxNodes: .max) }
+check((try? deep.get())?.count == chainLength + 1, "a million-deep chain is walked without recursion")
+let chain = Dictionary(uniqueKeysWithValues: (0..<200).map { ($0, [$0 + 1]) })
+check(try! walked(chain, maxDepth: 200).get().count == 201, "depth exactly at the cap is allowed")
+if case .failure(let e) = walked(chain) {
+    check(e.message.contains("deeper than \(WALK_MAX_DEPTH) levels"), "depth cap message: \(e.message)")
+} else { check(false, "a chain deeper than the cap stops") }
+let wide: [Int: [Int]] = [0: Array(1...10)]
+check(try! walked(wide, maxNodes: 11).get().count == 11, "node count exactly at the cap is allowed")
+if case .failure(let e) = walked(wide, maxNodes: 10) {
+    check(e.message.contains("over 10 elements"), "node cap message: \(e.message)")
+} else { check(false, "a tree over the node cap stops") }
 
 if failures == 0 { print("OK") } else { print("\(failures) failures"); exit(1) }

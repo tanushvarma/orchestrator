@@ -85,17 +85,18 @@ func role(_ e: AXUIElement) -> String { str(e, "AXRole") }
 func desc(_ e: AXUIElement) -> String { str(e, "AXDescription") }
 func ident(_ e: AXUIElement) -> String { str(e, "AXIdentifier") }
 
-/// Depth-first walk; `skip` prunes a subtree (the element itself is still visited).
-func walk(_ root: AXUIElement, skip: (AXUIElement) -> Bool = { _ in false }) -> [AXUIElement] {
-    var out: [AXUIElement] = []
-    func go(_ e: AXUIElement) {
-        out.append(e)
-        if skip(e) { return }
-        for c in kids(e) { go(c) }
-    }
-    go(root)
-    return out
+/// An AXUIElement keyed by identity (CFEqual/CFHash), so a walk can tell an element it has seen.
+struct AXKey: Hashable {
+    let e: AXUIElement
+    static func == (a: AXKey, b: AXKey) -> Bool { CFEqual(a.e, b.e) }
+    func hash(into h: inout Hasher) { h.combine(CFHash(e)) }
 }
+/// Depth-first walk (core.swift `walkTree`); `skip` prunes a subtree (the element itself is still
+/// visited). A cycle is walked once; hitting a walk cap stops the command.
+func walk(_ root: AXUIElement, skip: (AXUIElement) -> Bool = { _ in false }) -> [AXUIElement] {
+    do { return try walkTree(root, id: AXKey.init, children: kids, skip: skip) } catch { die(walkStop(error)) }
+}
+func walkStop(_ error: Error) -> String { (error as? WalkLimit)?.message ?? "accessibility walk failed: \(error)" }
 func isSidebar(_ e: AXUIElement) -> Bool { role(e) == "AXOutline" && desc(e) == "Sidebar" }
 
 /// The window's content (sidebar rows pruned) as flat nodes, one AX round trip per element.
@@ -107,17 +108,18 @@ struct Snap {
 func snapshot(_ w: AXUIElement) -> Snap {
     let keys = ["AXRole", "AXSubrole", "AXDescription", "AXValue", "AXIdentifier", "AXChildren"] as CFArray
     var els: [AXUIElement] = [], nodes: [Node] = []
-    func go(_ e: AXUIElement, _ depth: Int) {
-        var vals: CFArray?
-        guard AXUIElementCopyMultipleAttributeValues(e, keys, [], &vals) == .success,
-              let a = vals as? [AnyObject], a.count == 6 else { return }
-        let n = Node(role: (a[0] as? String) ?? "", subrole: (a[1] as? String) ?? "", desc: (a[2] as? String) ?? "",
-                     value: (a[3] as? String) ?? "", ident: (a[4] as? String) ?? "", depth: depth, ref: els.count)
-        els.append(e); nodes.append(n)
-        if n.role == "AXOutline" && n.desc == "Sidebar" { return }
-        for c in (a[5] as? [AXUIElement]) ?? [] { go(c, depth + 1) }
-    }
-    go(w, 0)
+    do {
+        try depthFirst(w, id: AXKey.init) { e, depth in
+            var vals: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(e, keys, [], &vals) == .success,
+                  let a = vals as? [AnyObject], a.count == 6 else { return [] }
+            let n = Node(role: (a[0] as? String) ?? "", subrole: (a[1] as? String) ?? "", desc: (a[2] as? String) ?? "",
+                         value: (a[3] as? String) ?? "", ident: (a[4] as? String) ?? "", depth: depth, ref: els.count)
+            els.append(e); nodes.append(n)
+            if n.role == "AXOutline" && n.desc == "Sidebar" { return [] }
+            return (a[5] as? [AXUIElement]) ?? []
+        }
+    } catch { die(walkStop(error)) }
     return Snap(els: els, nodes: nodes)
 }
 
@@ -266,7 +268,9 @@ func age(_ stamp: String?) -> Double {
 
 func mainWindow() -> AXUIElement {
     func find() -> AXUIElement? {
-        for w in (attr(AX, "AXWindows") as? [AXUIElement]) ?? [] where str(w, "AXTitle").hasPrefix("Gemini") {
+        // With no window open, Gemini lists the application element itself under AXWindows, and
+        // that element is its own child (seen 2026-12-20); only real windows count.
+        for w in (attr(AX, "AXWindows") as? [AXUIElement]) ?? [] where role(w) == "AXWindow" && str(w, "AXTitle").hasPrefix("Gemini") {
             if walk(w).contains(where: { desc($0) == "Ask Gemini" || ident($0) == "sidebar_toggle" }) { return w }
         }
         return nil
