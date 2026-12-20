@@ -183,4 +183,35 @@ let longAnswer = String(repeating: "A rounding error can creep into floating poi
     + "If the totals disagree, could you try again with exact arithmetic? I encountered an error like this before."
 check(longAnswer.count >= 400 && !errorReply(longAnswer), "long answer mentioning error and try again is not an error")
 
+// Tree walk: iterative, cycle-safe, capped. Fake trees are Int nodes with a children function.
+func walked(_ tree: [Int: [Int]], skip: (Int) -> Bool = { _ in false }, maxDepth: Int = WALK_MAX_DEPTH,
+            maxNodes: Int = WALK_MAX_NODES) -> Result<[Int], WalkLimit> {
+    Result { try walkTree(0, id: { $0 }, children: { tree[$0] ?? [] }, skip: skip, maxDepth: maxDepth, maxNodes: maxNodes) }
+        .mapError { $0 as! WalkLimit }
+}
+let plain: [Int: [Int]] = [0: [1, 4], 1: [2, 3], 4: [5]]
+check(try! walked(plain).get() == [0, 1, 2, 3, 4, 5], "walk is depth-first pre-order")
+check(try! walked(plain, skip: { $0 == 1 }).get() == [0, 1, 4, 5], "skip prunes the subtree but keeps the node")
+var depths: [Int: Int] = [:]
+try! depthFirst(0, id: { $0 }) { n, d in depths[n] = d; return plain[n] ?? [] }
+check(depths == [0: 0, 1: 1, 2: 2, 3: 2, 4: 1, 5: 2], "depths are counted from the root")
+// A cycle back to the root and to an ancestor, plus a shared child: each node once.
+let cyclic: [Int: [Int]] = [0: [1, 3], 1: [2], 2: [0, 1, 3], 3: [0]]
+check(try! walked(cyclic).get() == [0, 1, 2, 3], "a cycle is walked once")
+check(try! walked([0: [0]]).get() == [0], "a self-loop is walked once")
+// A very deep chain: no stack overflow without caps, a clear stop with them.
+let chainLength = 1_000_000
+let deep = Result { try walkTree(0, id: { $0 }, children: { $0 < chainLength ? [$0 + 1] : [] }, maxDepth: .max, maxNodes: .max) }
+check((try? deep.get())?.count == chainLength + 1, "a million-deep chain is walked without recursion")
+let chain = Dictionary(uniqueKeysWithValues: (0..<200).map { ($0, [$0 + 1]) })
+check(try! walked(chain, maxDepth: 200).get().count == 201, "depth exactly at the cap is allowed")
+if case .failure(let e) = walked(chain) {
+    check(e.message.contains("deeper than \(WALK_MAX_DEPTH) levels"), "depth cap message: \(e.message)")
+} else { check(false, "a chain deeper than the cap stops") }
+let wide: [Int: [Int]] = [0: Array(1...10)]
+check(try! walked(wide, maxNodes: 11).get().count == 11, "node count exactly at the cap is allowed")
+if case .failure(let e) = walked(wide, maxNodes: 10) {
+    check(e.message.contains("over 10 elements"), "node cap message: \(e.message)")
+} else { check(false, "a tree over the node cap stops") }
+
 if failures == 0 { print("OK") } else { print("\(failures) failures"); exit(1) }
