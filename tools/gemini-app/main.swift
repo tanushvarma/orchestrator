@@ -267,17 +267,23 @@ func age(_ stamp: String?) -> Double {
 // MARK: - Window, sidebar, composer
 
 func mainWindow() -> AXUIElement {
-    func find() -> AXUIElement? {
+    // Read-only: AX attribute reads and walks only, no writes, no focus changes.
+    func look() -> WindowLook<AXUIElement> {
         // With no window open, Gemini lists the application element itself under AXWindows, and
-        // that element is its own child (seen 2026-12-20); only real windows count.
-        for w in (attr(AX, "AXWindows") as? [AXUIElement]) ?? [] where role(w) == "AXWindow" && str(w, "AXTitle").hasPrefix("Gemini") {
-            if walk(w).contains(where: { desc($0) == "Ask Gemini" || ident($0) == "sidebar_toggle" }) { return w }
+        // that element is its own child (seen 2026-12-20); only real windows count. The same
+        // happens transiently mid-generation with the window minimised, hence findWindow's retries.
+        let listed = (attr(AX, "AXWindows") as? [AXUIElement]) ?? []
+        let windows = listed.filter { role($0) == "AXWindow" }
+        for w in windows where str(w, "AXTitle").hasPrefix("Gemini") {
+            if walk(w).contains(where: { desc($0) == "Ask Gemini" || ident($0) == "sidebar_toggle" }) { return .found(w) }
         }
-        return nil
+        return .missing(listed.isEmpty ? .empty : windows.isEmpty ? .appOnly : .noMatch)
     }
-    if let w = find() { WIN = w; return w }
+    switch findWindow(look: look, wait: sleep, clock: { Date().timeIntervalSinceReferenceDate }) {
+    case .success(let w): WIN = w; return w
     // The driver never reopens a window (reopening activates Gemini, measured 2026-12-18).
-    die("the Gemini window is closed (or showing login/onboarding); the driver never reopens it. Open it yourself, then minimise it (Cmd-M) instead of closing it; see tools/gemini-app/TEST.md")
+    case .failure(let miss): die(windowMissMessage(miss))
+    }
 }
 
 struct Conv {

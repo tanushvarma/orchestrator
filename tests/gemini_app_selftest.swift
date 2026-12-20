@@ -214,4 +214,37 @@ if case .failure(let e) = walked(wide, maxNodes: 10) {
     check(e.message.contains("over 10 elements"), "node cap message: \(e.message)")
 } else { check(false, "a tree over the node cap stops") }
 
+// Main window lookup: retries a transient miss, against a fake finder and clock (no AX).
+final class FakeWindows {
+    var looks: [WindowLook<String>]; var t = 0.0; var waits: [Double] = []; var calls = 0
+    init(_ looks: [WindowLook<String>]) { self.looks = looks }
+    func run(retries: Int = 6, interval: Double = 1.75) -> Result<String, WindowMiss> {
+        findWindow(retries: retries, interval: interval,
+                   look: { calls += 1; return looks.count > 1 ? looks.removeFirst() : looks[0] },
+                   wait: { waits.append($0); t += $0 }, clock: { t })
+    }
+}
+let firstTry = FakeWindows([.found("w")])
+check((try? firstTry.run().get()) == "w" && firstTry.calls == 1 && firstTry.waits.isEmpty, "found at once: one look, no wait")
+let transient = FakeWindows([.missing(.appOnly), .missing(.appOnly), .missing(.appOnly), .found("w")])
+check((try? transient.run().get()) == "w" && transient.calls == 4 && transient.waits == [1.75, 1.75, 1.75],
+      "transient app-element-only miss is retried until the window shows up")
+let lastChance = FakeWindows(Array(repeating: .missing(.appOnly), count: 6) + [.found("w")])
+check((try? lastChance.run().get()) == "w" && lastChance.calls == 7, "found on the last retry")
+let gone = FakeWindows([.missing(.appOnly)])
+if case .failure(let m) = gone.run() {
+    check(m == WindowMiss(shape: .appOnly, looks: 7, seconds: 10.5) && gone.calls == 7 && gone.waits.count == 6,
+          "persistent miss: 7 looks over ~10s, then gives up")
+    check(windowMissMessage(m).contains("no Gemini window found after 7 looks over 10s")
+          && windowMissMessage(m).contains("only the application element")
+          && windowMissMessage(m).contains("never reopens"), "app-only message says not found after retries, never reopens")
+} else { check(false, "persistent miss fails") }
+let flip = FakeWindows([.missing(.appOnly), .missing(.appOnly), .missing(.empty)])
+if case .failure(let m) = flip.run() { check(m.shape == .empty, "the last look's shape is reported") } else { check(false, "flip fails") }
+let closedMsg = windowMissMessage(WindowMiss(shape: .empty, looks: 7, seconds: 10.5))
+check(closedMsg.hasPrefix("the Gemini window is closed (AXWindows empty") && closedMsg.contains("never reopens"), "empty AXWindows reads as closed")
+check(windowMissMessage(WindowMiss(shape: .noMatch, looks: 7, seconds: 10.5)).contains("login/onboarding"), "unmatched window hints at login")
+let noRetry = FakeWindows([.missing(.empty), .found("w")])
+check((try? noRetry.run(retries: 0).get()) == nil && noRetry.calls == 1, "retries: 0 looks once")
+
 if failures == 0 { print("OK") } else { print("\(failures) failures"); exit(1) }

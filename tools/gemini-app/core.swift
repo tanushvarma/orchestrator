@@ -175,6 +175,58 @@ final class UIGuard {
     }
 }
 
+// MARK: - Main window lookup
+
+/// What AXWindows held on one look, when no usable Gemini window was found in it.
+enum WindowsShape: Equatable {
+    case empty          // AXWindows empty or unreadable
+    case appOnly        // only non-window elements (Gemini lists the application element itself)
+    case noMatch        // real AXWindows, but none is the Gemini main window (login/onboarding?)
+}
+/// One read-only look at AXWindows: the main window, or the shape of what was there instead.
+enum WindowLook<W> {
+    case found(W)
+    case missing(WindowsShape)
+}
+struct WindowMiss: Error, Equatable {
+    let shape: WindowsShape  // what the last look saw
+    let looks: Int
+    let seconds: Double
+}
+/// While Gemini generates with its window minimised, AXWindows can transiently hold only the
+/// application element (seen 2026-12-20, mid-generation). So a miss is looked at again,
+/// `retries` more times `interval` seconds apart, before it counts. `look` must be read-only.
+/// Finder, wait and clock are injected so the logic is unit tested without Accessibility.
+func findWindow<W>(retries: Int = 6, interval: Double = 1.75, look: () -> WindowLook<W>,
+                   wait: (Double) -> Void, clock: () -> Double) -> Result<W, WindowMiss> {
+    let start = clock()
+    var looks = 0
+    while true {
+        looks += 1
+        switch look() {
+        case .found(let w): return .success(w)
+        case .missing(let shape):
+            if looks > retries {
+                return .failure(WindowMiss(shape: shape, looks: looks, seconds: clock() - start))
+            }
+        }
+        wait(interval)
+    }
+}
+
+let REOPEN_HINT = "the driver never reopens it. Open it yourself, then minimise it (Cmd-M) instead of closing it; see tools/gemini-app/TEST.md"
+func windowMissMessage(_ m: WindowMiss) -> String {
+    let after = "after \(m.looks) looks over \(String(format: "%.0f", m.seconds))s"
+    switch m.shape {
+    case .empty:
+        return "the Gemini window is closed (AXWindows empty \(after)); \(REOPEN_HINT)"
+    case .appOnly:
+        return "no Gemini window found \(after) (AXWindows lists only the application element): the window is closed, or Accessibility is still not reporting it mid-generation; if the window is minimised, re-run in a moment. Otherwise \(REOPEN_HINT)"
+    case .noMatch:
+        return "no Gemini main window found \(after) (a window is listed but shows no message box or sidebar: login/onboarding?); \(REOPEN_HINT)"
+    }
+}
+
 // MARK: - Prompt refs
 
 /// Every prompt the driver sends ends with a ref line, so `read`/`status` can tell this turn's
