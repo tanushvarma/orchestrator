@@ -266,18 +266,54 @@ func age(_ stamp: String?) -> Double {
 
 // MARK: - Window, sidebar, composer
 
-func mainWindow() -> AXUIElement {
-    func find() -> AXUIElement? {
-        // With no window open, Gemini lists the application element itself under AXWindows, and
-        // that element is its own child (seen 2026-12-20); only real windows count.
-        for w in (attr(AX, "AXWindows") as? [AXUIElement]) ?? [] where role(w) == "AXWindow" && str(w, "AXTitle").hasPrefix("Gemini") {
-            if walk(w).contains(where: { desc($0) == "Ask Gemini" || ident($0) == "sidebar_toggle" }) { return w }
+/// AX messaging timeout for the app outside window lookup (AXUIElementSetMessagingTimeout).
+let AX_TIMEOUT: Float = 10
+/// Reads an attribute, keeping the AX error: no value reads as nil, any other error fails.
+func readAttr(_ e: AXUIElement, _ k: String, _ what: String) -> Result<AnyObject?, AXFail> {
+    var v: CFTypeRef?
+    let rc = AXUIElementCopyAttributeValue(e, k as CFString, &v)
+    if rc == .success { return .success(v) }
+    if rc == .noValue { return .success(nil) }
+    return .failure(AXFail(code: rc.rawValue, what: what))
+}
+/// AXWindows with each entry's role, title and identity, or the first AX error.
+func readWindows() -> Result<[WindowEntry<AXUIElement>], AXFail> {
+    Result {
+        guard let raw = try readAttr(AX, "AXWindows", "AXWindows").get() else { return [] }
+        guard let listed = raw as? [AXUIElement] else { throw AXFail(code: -25200, what: "AXWindows is not a list of elements") }
+        return try listed.enumerated().map { i, w in
+            WindowEntry(el: w, role: (try readAttr(w, "AXRole", "AXRole of AXWindows[\(i)]").get() as? String) ?? "",
+                        title: (try readAttr(w, "AXTitle", "AXTitle of AXWindows[\(i)]").get() as? String) ?? "",
+                        sameAsApp: CFEqual(w, AX))
         }
-        return nil
+    }.mapError { $0 as! AXFail }
+}
+
+/// Finds the main window once per command (reads only: no writes, no focus changes) and records
+/// it in WIN for the guard. The driver never reopens a window (reopening activates Gemini,
+/// measured 2026-12-18).
+func mainWindow() -> AXUIElement {
+    // With no window open, Gemini lists the application element itself under AXWindows, and that
+    // element is its own child (seen 2026-12-20); only real windows count. The same happens
+    // transiently mid-generation with the window minimised, hence findWindow's retries. Each look
+    // runs under an AX messaging timeout of the time left, so slow reads cannot outlast the budget.
+    let systemWide = AXUIElementCreateSystemWide()
+    defer {
+        AXUIElementSetMessagingTimeout(AX, AX_TIMEOUT)
+        AXUIElementSetMessagingTimeout(systemWide, 0)  // 0 restores the system default
     }
-    if let w = find() { WIN = w; return w }
-    // The driver never reopens a window (reopening activates Gemini, measured 2026-12-18).
-    die("the Gemini window is closed (or showing login/onboarding); the driver never reopens it. Open it yourself, then minimise it (Cmd-M) instead of closing it; see tools/gemini-app/TEST.md")
+    func look(_ timeout: Double) -> WindowLook<AXUIElement> {
+        AXUIElementSetMessagingTimeout(AX, Float(timeout))
+        AXUIElementSetMessagingTimeout(systemWide, Float(timeout))  // elements below the app element
+        pump(0)  // NSRunningApplication.isTerminated is refreshed on a run-loop turn
+        return classifyWindows(terminated: APP.isTerminated, listed: readWindows()) { w in
+            walk(w).contains(where: { desc($0) == "Ask Gemini" || ident($0) == "sidebar_toggle" })
+        }
+    }
+    switch findWindow(look: look, wait: sleep, clock: { ProcessInfo.processInfo.systemUptime }) {
+    case .success(let w): WIN = w; return w
+    case .failure(let miss): die(windowMissMessage(miss))
+    }
 }
 
 struct Conv {
@@ -333,10 +369,9 @@ func entry(_ name: String) -> Entry {
 }
 
 /// Select the recorded chat in the sidebar, wait until its own transcript is shown, return the window.
-@discardableResult func select(_ name: String) -> AXUIElement {
+@discardableResult func select(_ name: String, _ w: AXUIElement) -> AXUIElement {
     let e = entry(name)
     let id = e["id"]!
-    let w = mainWindow()
     func row() -> Conv? { conversations(w).first { $0.id == id } }
     guard let c = row() else {
         die("chat '\(name)' (\(id), last title '\(e["title"] ?? "")') is not in the sidebar (deleted, or scrolled out of the loaded list)")
@@ -457,8 +492,7 @@ func state(_ name: String, _ w: AXUIElement) -> State {
     return .done(last.reply)
 }
 
-func listCmd() {
-    let w = mainWindow()
+func listCmd(_ w: AXUIElement) {
     let byID = Dictionary(loadChats().compactMap { k, v in v["id"].map { ($0, k) } }, uniquingKeysWith: { a, _ in a })
     for c in conversations(w) {
         var line = (c.selected ? "* " : "  ") + c.title
@@ -468,12 +502,11 @@ func listCmd() {
     }
 }
 
-func newCmd(_ name: String, _ text: String) {
+func newCmd(_ name: String, _ text: String, _ w: AXUIElement) {
     if let old = loadChats()[name] {
         if (old["id"] ?? "").isEmpty { die("'\(name)' is recorded without a conversation id (an earlier `new` was interrupted); check the sidebar for that chat and remove the entry from \(CHATS)") }
         die("a chat is already recorded as '\(name)'")
     }
-    let w = mainWindow()
     // Text in the box belongs to someone (a fill whose send has not run yet); New chat would lose or move it.
     guard trim(boxText(composer(snapshot(w)))).isEmpty else { die("the message box is not empty; not starting a new chat over it") }
     let before = Set(conversations(w).map { $0.id })
@@ -505,8 +538,7 @@ func selectorLabel(_ w: AXUIElement) -> String {
     return d.replacingOccurrences(of: ", Choose model", with: "")
 }
 /// Read-only: the model selector's label (e.g. "Neon, High"); the menu itself is never opened.
-func modelsCmd() {
-    let w = mainWindow()
+func modelsCmd(_ w: AXUIElement) {
     let l = selectorLabel(w)
     guard !l.isEmpty else { die("model selector not found") }
     print("current: \(l)")
@@ -550,33 +582,34 @@ guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: B
 }
 APP = app
 AX = AXUIElementCreateApplication(app.processIdentifier)
-AXUIElementSetMessagingTimeout(AX, 10)
-// Find the window (reads only), then the visibility gate, before anything is written.
-_ = mainWindow()
+AXUIElementSetMessagingTimeout(AX, AX_TIMEOUT)
+// Find the window once (reads only), then the visibility gate on that window, before anything is
+// written; every command works on this same window.
+let WINDOW = mainWindow()
 gate()
 
 switch inv.cmd {
 case "list":
-    listCmd()
+    listCmd(WINDOW)
 case "new":
-    newCmd(inv.chat!, promptText)
+    newCmd(inv.chat!, promptText, WINDOW)
 case "fill":
     let name = inv.chat!
-    let w = select(name)
+    let w = select(name, WINDOW)
     _ = fill(w, name, entry(name)["id"], promptText)
 case "send":
     let name = inv.chat!
     guard let nonce = entry(name)["fill_nonce"] else { die("nothing filled for '\(name)'; use `ask` (fill + send in one step)") }
-    send(select(name), name, entry(name)["id"], promptText, nonce)
+    send(select(name, WINDOW), name, entry(name)["id"], promptText, nonce)
 case "ask":
     let name = inv.chat!
-    let w = select(name)
+    let w = select(name, WINDOW)
     guard !busy(snapshot(w)) else { die("chat is still generating a reply") }
     let id = entry(name)["id"]
     send(w, name, id, promptText, fill(w, name, id, promptText))
 case "read":
     let name = inv.chat!, out = inv.args[0]
-    switch state(name, select(name)) {
+    switch state(name, select(name, WINDOW)) {
     case .busy: print("BUSY"); exit(EXIT_BUSY)
     case .empty: print("EMPTY"); exit(EXIT_EMPTY)
     case .done(let r):
@@ -585,15 +618,15 @@ case "read":
     }
 case "status":
     let name = inv.chat!
-    switch state(name, select(name)) {
+    switch state(name, select(name, WINDOW)) {
     case .busy: print("BUSY"); exit(EXIT_BUSY)
     case .empty: print("EMPTY"); exit(EXIT_EMPTY)
     case .done: print("DONE")
     }
 case "models":
-    modelsCmd()
+    modelsCmd(WINDOW)
 case "dump":
-    dumpCmd(inv.chat.map { select($0) } ?? mainWindow())
+    dumpCmd(inv.chat.map { select($0, WINDOW) } ?? WINDOW)
 default:
     die(USAGE)
 }
