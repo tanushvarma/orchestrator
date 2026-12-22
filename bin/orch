@@ -4,6 +4,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import fcntl
 import json
 import os
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -98,42 +100,60 @@ TERMINAL_STATUSES = ("merged", "cleaned")
 
 
 def mutate_ledger(mutate: Callable[[dict], object]) -> object:
-    """Reload the whole ledger under the lock, apply `mutate` in place, save.
+    """Reload the whole ledger under the lock, apply `mutate` in place, save if it changed.
 
-    The only way to write a ledger other than mutate_task: never save a snapshot
-    loaded outside the lock, and never run a subprocess inside `mutate`.
+    The only way to write the ledger: never save a snapshot loaded outside the lock,
+    and never run a subprocess inside `mutate`.
     """
     with _ledger_lock():
         ledger = load_ledger()
         ledger.setdefault("tasks", {})
+        before = copy.deepcopy(ledger)
         result = mutate(ledger)
-        save_ledger(ledger)
+        if ledger != before:
+            save_ledger(ledger)
         return result
 
 
-def write_own_fields(task_rec: dict, fields: dict, *, revive: bool = False) -> None:
-    """Merge a writer's own `fields` into `task_rec` and the current ledger record.
+def _same_claim(a: dict, b: dict) -> bool:
+    """Same spawn of a task. Records from before claim_id existed match on created_at alone."""
+    return a.get("claim_id") == b.get("claim_id") and a.get("created_at") == b.get("created_at")
+
+
+def write_own_fields(task_rec: dict, fields: dict, *, revive: bool | str = False) -> bool:
+    """Merge a writer's own `fields` into the current ledger record, then into `task_rec`.
 
     Fields owned by others (review_count, review_reserved, pr_url, ...) are left alone.
+    Nothing is written if the record now belongs to another spawn (claim_id or
+    created_at differ); returns False then, and `task_rec` is left as is.
     A missing record is re-inserted in full from `task_rec`, since a process on older
-    code may have erased it. A merged or cleaned record keeps its status unless `revive`
-    (explicit commands: the start of a run, merge, cleanup), so a late worker update
-    cannot bring it back.
+    code may have erased it.
+    A merged or cleaned status is kept (and copied into `task_rec`) unless `revive` is
+    True (final merge, cleanup) or equals that status (a run starting on a task the
+    caller loaded with it), so a late update cannot bring the task back.
     """
-    task_rec.update(fields)
     task_id = task_rec["task_id"]
 
-    def _apply(ledger: dict) -> None:
+    def _apply(ledger: dict) -> dict | None:
         current = ledger["tasks"].get(task_id)
-        if current is None:
-            ledger["tasks"][task_id] = dict(task_rec)
-            return
+        if current is not None and not _same_claim(current, task_rec):
+            return None
+        base = task_rec if current is None else current
         update = dict(fields)
-        if not revive and current.get("status") in TERMINAL_STATUSES:
-            update.pop("status", None)
-        current.update(update)
+        status = base.get("status")
+        if status in TERMINAL_STATUSES and revive is not True and revive != status:
+            update["status"] = status
+        if current is None:
+            ledger["tasks"][task_id] = {**task_rec, **update}
+        else:
+            current.update(update)
+        return update
 
-    mutate_ledger(_apply)
+    committed = mutate_ledger(_apply)
+    if committed is None:
+        return False
+    task_rec.update(committed)  # type: ignore[arg-type]
+    return True
 
 
 def mutate_task(task_id: str, mutate: Callable[[dict], object]) -> tuple[bool, object]:
@@ -143,14 +163,14 @@ def mutate_task(task_id: str, mutate: Callable[[dict], object]) -> tuple[bool, o
     alone: (False, None), nothing saved. Use after long-running steps so a stale
     snapshot never overwrites other changes.
     """
-    with _ledger_lock():
-        ledger = load_ledger()
-        task = ledger.get("tasks", {}).get(task_id)
+
+    def _apply(ledger: dict) -> tuple[bool, object]:
+        task = ledger["tasks"].get(task_id)
         if task is None:
             return False, None
-        result = mutate(task)
-        save_ledger(ledger)
-        return True, result
+        return True, mutate(task)
+
+    return mutate_ledger(_apply)  # type: ignore[return-value]
 
 
 def update_task_fields(task_id: str, fields: dict) -> bool:
@@ -787,7 +807,12 @@ def run_worker_with_context_guard(
             "updated_at": now_iso(),
         }
     )
-    write_own_fields(task_rec, start_fields, revive=True)
+    # A merged or cleaned task restarts only if the caller loaded it that way.
+    seen_status = task_rec.get("status")
+    if not write_own_fields(task_rec, start_fields, revive=seen_status or False):
+        sys.exit(f"Task '{task_id}' was respawned since it was loaded; not starting the worker.")
+    if task_rec["status"] != "running":
+        sys.exit(f"Task '{task_id}' became {task_rec['status']} since it was loaded; not starting the worker.")
 
     def _on_live_update(update: dict) -> None:
         live_fields: dict = {"status": "running"}
@@ -843,7 +868,6 @@ def run_worker_with_context_guard(
         )
         run_fields["last_log"] = payload.get("_log_path")
         run_fields["updated_at"] = now_iso()
-        task_rec.update(run_fields)
 
         if payload.get("_stopped_by_ctx_guard"):
             handoff_index = total_relays + 1
@@ -913,6 +937,7 @@ def run_worker_with_context_guard(
                 {
                     **run_fields,
                     "relays": total_relays,
+                    "turns": current_turn,
                     "status": "paused_ctx",
                     "needs_reset": True,
                     "updated_at": now_iso(),
@@ -927,6 +952,7 @@ def run_worker_with_context_guard(
             {
                 **run_fields,
                 "relays": total_relays,
+                "turns": current_turn,
                 "status": "error" if is_err else "in_review",
                 "needs_reset": needs_reset,
                 "updated_at": now_iso(),
@@ -970,11 +996,20 @@ def resolve_budget_arg(args: argparse.Namespace, cfg: dict) -> int:
     return default_context_budget(cfg)
 
 
+def _exit_if_active(ledger: dict, task_id: str) -> None:
+    previous = ledger["tasks"].get(task_id)
+    if previous is not None and previous.get("status") not in TERMINAL_STATUSES:
+        sys.exit(f"Active task '{task_id}' already exists. Use 'orch resume' or 'orch cleanup' first.")
+
+
 def cmd_spawn(args: argparse.Namespace) -> None:
     cfg = load_config()
+    ledger = load_ledger()
     repo, repo_path = resolve_repo(cfg, args.repo)
 
     task_id = f"{args.repo}-{args.slug}"
+    # Early read-only check for the usual error order; the locked claim below decides.
+    _exit_if_active(ledger, task_id)
 
     base_branch = args.base or repo.get("default_branch") or "main"
     # Fallback to current HEAD if base_branch doesn't exist locally
@@ -995,6 +1030,7 @@ def cmd_spawn(args: argparse.Namespace) -> None:
 
     task_rec = {
         "task_id": task_id,
+        "claim_id": uuid.uuid4().hex,
         "repo": args.repo,
         "repo_path": str(repo_path),
         "worktree": str(worktree),
@@ -1020,35 +1056,30 @@ def cmd_spawn(args: argparse.Namespace) -> None:
         "updated_at": now_iso(),
     }
     inserted = dict(task_rec)
+    claim: dict = {}  # "replaced" is set once this call inserts its record
 
     # Check for an active task and claim the slug in one locked step, before any
     # worktree exists, so two spawns of the same slug cannot both pass.
-    def _claim(ledger: dict) -> tuple[bool, dict | None]:
-        previous = ledger["tasks"].get(task_id)
-        if previous is not None and previous.get("status") not in TERMINAL_STATUSES:
-            return False, None
+    def _claim(ledger: dict) -> None:
+        _exit_if_active(ledger, task_id)
+        claim["replaced"] = ledger["tasks"].get(task_id)
         ledger["tasks"][task_id] = dict(inserted)
-        return True, previous
 
-    claimed, replaced = mutate_ledger(_claim)  # type: ignore[misc]
-    if not claimed:
-        sys.exit(f"Active task '{task_id}' already exists. Use 'orch resume' or 'orch cleanup' first.")
-
-    def _release() -> None:
+    def _undo(ledger: dict) -> None:
         """Undo only this call's claim: drop the record it inserted or restore the one it replaced."""
-
-        def _undo(ledger: dict) -> None:
-            current = ledger["tasks"].get(task_id)
-            if current is None or current.get("created_at") != inserted["created_at"]:
-                return  # not ours any more
+        replaced = claim["replaced"]
+        current = ledger["tasks"].get(task_id)
+        if current is None:
+            if replaced is not None:
+                ledger["tasks"][task_id] = replaced
+        elif current.get("claim_id") == inserted["claim_id"]:
             if replaced is None:
                 del ledger["tasks"][task_id]
             else:
                 ledger["tasks"][task_id] = replaced
 
-        mutate_ledger(_undo)
-
     try:
+        mutate_ledger(_claim)
         ensure_worktree_excluded(repo_path)
 
         if worktree.exists():
@@ -1060,7 +1091,8 @@ def cmd_spawn(args: argparse.Namespace) -> None:
         if wt_res.returncode != 0:
             sys.exit(f"Failed to create worktree:\n{wt_res.stderr}")
     except BaseException:
-        _release()
+        if "replaced" in claim:
+            mutate_ledger(_undo)
         raise
 
     payload, relays_used = run_worker_with_context_guard(
@@ -1740,7 +1772,8 @@ def cmd_merge(args: argparse.Namespace) -> None:
     # The git and gh work above and below runs outside the lock; only merge's own
     # fields are written, into the current record.
     if args.open:
-        write_own_fields(task, {"pr_url": pr_url, "status": "pr_open", "updated_at": now_iso()}, revive=True)
+        # Never demotes a merged or cleaned task; pr_url is still recorded.
+        write_own_fields(task, {"pr_url": pr_url, "status": "pr_open", "updated_at": now_iso()})
         _close_worker_tmux_window(args.task_id)
         return
 
