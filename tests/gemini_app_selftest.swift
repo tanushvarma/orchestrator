@@ -214,37 +214,96 @@ if case .failure(let e) = walked(wide, maxNodes: 10) {
     check(e.message.contains("over 10 elements"), "node cap message: \(e.message)")
 } else { check(false, "a tree over the node cap stops") }
 
-// Main window lookup: retries a transient miss, against a fake finder and clock (no AX).
+// Main window lookup: classification of one look (no AX).
+func entry(_ role: String, _ title: String = "", app: Bool = false) -> WindowEntry<String> {
+    WindowEntry(el: role + ":" + title, role: role, title: title, sameAsApp: app)
+}
+func classify(_ listed: Result<[WindowEntry<String>], AXFail>, terminated: Bool = false,
+              ui: Set<String> = ["AXWindow:Gemini"]) -> String {
+    switch classifyWindows(terminated: terminated, listed: listed, hasMainUI: { ui.contains($0) }) {
+    case .found(let w): return "found \(w)"
+    case .missing(let s): return "missing \(s)"
+    case .fatal(let why): return "fatal \(why)"
+    }
+}
+check(classify(.success([])) == "missing empty", "empty AXWindows")
+check(classify(.success([entry("AXApplication", "Gemini", app: true)])) == "missing appOnly", "app element (CFEqual) only")
+check(classify(.success([entry("AXApplication", "Gemini")])) == "missing appOnly", "app element (role AXApplication) only")
+check(classify(.success([entry("AXGroup", "Gemini", app: true), entry("AXApplication")])) == "missing appOnly",
+      "app element by CFEqual counts as the app whatever its role")
+check(classify(.success([entry("AXSheet"), entry("", "x")])) == "missing nonWindow([\"AXSheet\", \"(no role)\"])",
+      "non-window entries report their roles")
+check(classify(.success([entry("AXApplication", app: true), entry("AXSheet")])) == "missing nonWindow([\"AXSheet\"])",
+      "app element plus a non-window reports the non-window")
+check(classify(.success([entry("AXWindow", "Settings")])) == "missing noMatch([\"Settings\"])", "wrong title")
+check(classify(.success([entry("AXWindow", "Gemini")]), ui: []) == "missing noMatch([\"Gemini\"])",
+      "Gemini window without message box or sidebar")
+check(classify(.success([entry("AXApplication", "Gemini", app: true), entry("AXWindow", "Gemini")])) == "found AXWindow:Gemini",
+      "app element plus the real window finds the window")
+check(classify(.success([entry("AXWindow", "Gemini", app: true)])) == "missing appOnly",
+      "the app element never counts as a window, even with role AXWindow")
+check(classify(.success([entry("AXWindow", "Settings"), entry("AXWindow", "Gemini")])) == "found AXWindow:Gemini", "second window matches")
+check(classify(.failure(AXFail(code: -25204, what: "AXWindows"))) == "missing unreadable(\"AXWindows: AX error -25204\")",
+      "timeout is unreadable, retried")
+check(classify(.failure(AXFail(code: -25200, what: "AXRole of AXWindows[0]"))) == "missing unreadable(\"AXRole of AXWindows[0]: AX error -25200\")",
+      "generic failure is unreadable, retried")
+for code: Int32 in [-25201, -25202, -25205, -25208, -25211] {
+    check(classify(.failure(AXFail(code: code, what: "AXWindows"))) == "fatal AXWindows: AX error \(code)", "AX error \(code) is fatal")
+}
+check(classify(.success([entry("AXWindow", "Gemini")]), terminated: true) == "fatal Gemini is no longer running", "terminated app is fatal")
+
+// Main window lookup: retries against a fake look and a monotonic fake clock, with the real defaults.
 final class FakeWindows {
-    var looks: [WindowLook<String>]; var t = 0.0; var waits: [Double] = []; var calls = 0
-    init(_ looks: [WindowLook<String>]) { self.looks = looks }
-    func run(retries: Int = 6, interval: Double = 1.75) -> Result<String, WindowMiss> {
-        findWindow(retries: retries, interval: interval,
-                   look: { calls += 1; return looks.count > 1 ? looks.removeFirst() : looks[0] },
+    var looks: [WindowLook<String>]; var t = 1000.0; var waits: [Double] = []; var timeouts: [Double] = []
+    let lookCost: Double
+    init(_ looks: [WindowLook<String>], lookCost: Double = 0) { self.looks = looks; self.lookCost = lookCost }
+    var calls: Int { timeouts.count }
+    func run() -> Result<String, WindowMiss> {
+        findWindow(look: { timeouts.append($0); t += lookCost; return looks.count > 1 ? looks.removeFirst() : looks[0] },
                    wait: { waits.append($0); t += $0 }, clock: { t })
     }
 }
+func miss(_ r: Result<String, WindowMiss>) -> WindowMiss? { if case .failure(let m) = r { return m }; return nil }
+
 let firstTry = FakeWindows([.found("w")])
-check((try? firstTry.run().get()) == "w" && firstTry.calls == 1 && firstTry.waits.isEmpty, "found at once: one look, no wait")
+check((try? firstTry.run().get()) == "w" && firstTry.timeouts == [10] && firstTry.waits.isEmpty, "found at once: one look with the full budget, no wait")
 let transient = FakeWindows([.missing(.appOnly), .missing(.appOnly), .missing(.appOnly), .found("w")])
-check((try? transient.run().get()) == "w" && transient.calls == 4 && transient.waits == [1.75, 1.75, 1.75],
-      "transient app-element-only miss is retried until the window shows up")
-let lastChance = FakeWindows(Array(repeating: .missing(.appOnly), count: 6) + [.found("w")])
-check((try? lastChance.run().get()) == "w" && lastChance.calls == 7, "found on the last retry")
+check((try? transient.run().get()) == "w" && transient.waits == [1.75, 1.75, 1.75] && transient.timeouts == [10, 8.25, 6.5, 4.75],
+      "transient app-element-only miss is retried; each look gets the time left")
+let fromEmpty = FakeWindows([.missing(.empty), .found("w")])
+check((try? fromEmpty.run().get()) == "w" && fromEmpty.waits == [1.75], "recovers from an empty AXWindows")
+let fromNoMatch = FakeWindows([.missing(.noMatch(["Gemini"])), .missing(.unreadable("x")), .found("w")])
+check((try? fromNoMatch.run().get()) == "w" && fromNoMatch.waits == [1.75, 1.75], "recovers from noMatch and unreadable")
+
 let gone = FakeWindows([.missing(.appOnly)])
-if case .failure(let m) = gone.run() {
-    check(m == WindowMiss(shape: .appOnly, looks: 7, seconds: 10.5) && gone.calls == 7 && gone.waits.count == 6,
-          "persistent miss: 7 looks over ~10s, then gives up")
-    check(windowMissMessage(m).contains("no Gemini window found after 7 looks over 10s")
-          && windowMissMessage(m).contains("only the application element")
-          && windowMissMessage(m).contains("never reopens"), "app-only message says not found after retries, never reopens")
-} else { check(false, "persistent miss fails") }
+let goneMiss = miss(gone.run())
+check(goneMiss == WindowMiss(shape: .appOnly, fatal: nil, looks: 7, seconds: 10), "persistent miss: 7 looks over 10s")
+check(gone.waits == [1.75, 1.75, 1.75, 1.75, 1.75, 1.25], "the last wait stops at the deadline")
+check(gone.timeouts == [10, 8.25, 6.5, 4.75, 3, 1.25, 0.25], "the look at the deadline gets the minimum timeout")
+check(goneMiss.map(windowMissMessage) == "no Gemini window found after 7 looks over 10s (AXWindows lists only the application element): the window is closed, or Accessibility is still not reporting it mid-generation; if the window is minimised, re-run in a moment. Otherwise " + REOPEN_HINT,
+      "app-only message")
+
+let slow = FakeWindows([.missing(.unreadable("AXWindows: AX error -25204"))], lookCost: 4)
+let slowMiss = miss(slow.run())
+check(slowMiss == WindowMiss(shape: .unreadable("AXWindows: AX error -25204"), fatal: nil, looks: 3, seconds: 14)
+      && slow.waits == [1.75, 0.25] && slow.timeouts == [10, 4.25, 0.25], "slow looks are bounded by the deadline")
+check(slowMiss.map(windowMissMessage) == "cannot read Gemini's windows after 3 looks over 14s (AXWindows: AX error -25204); Gemini may be hung or busy; re-run in a moment",
+      "unreadable message")
+
 let flip = FakeWindows([.missing(.appOnly), .missing(.appOnly), .missing(.empty)])
-if case .failure(let m) = flip.run() { check(m.shape == .empty, "the last look's shape is reported") } else { check(false, "flip fails") }
-let closedMsg = windowMissMessage(WindowMiss(shape: .empty, looks: 7, seconds: 10.5))
-check(closedMsg.hasPrefix("the Gemini window is closed (AXWindows empty") && closedMsg.contains("never reopens"), "empty AXWindows reads as closed")
-check(windowMissMessage(WindowMiss(shape: .noMatch, looks: 7, seconds: 10.5)).contains("login/onboarding"), "unmatched window hints at login")
-let noRetry = FakeWindows([.missing(.empty), .found("w")])
-check((try? noRetry.run(retries: 0).get()) == nil && noRetry.calls == 1, "retries: 0 looks once")
+check(miss(flip.run())?.shape == .empty, "the last look's shape is reported")
+let dead = FakeWindows([.missing(.appOnly), .fatal("Gemini is no longer running")])
+let deadMiss = miss(dead.run())
+check(deadMiss == WindowMiss(shape: nil, fatal: "Gemini is no longer running", looks: 2, seconds: 1.75) && dead.waits == [1.75],
+      "a fatal look stops at once")
+check(deadMiss.map(windowMissMessage) == "cannot look for the Gemini window (Gemini is no longer running); not retrying", "fatal message")
+
+check(windowMissMessage(WindowMiss(shape: .empty, fatal: nil, looks: 7, seconds: 10))
+      == "the Gemini window is closed (AXWindows empty after 7 looks over 10s); " + REOPEN_HINT, "empty message")
+check(windowMissMessage(WindowMiss(shape: .nonWindow(["AXSheet"]), fatal: nil, looks: 7, seconds: 10))
+      == "no Gemini window found after 7 looks over 10s (AXWindows lists no window, only: AXSheet); if the window is minimised, re-run in a moment. Otherwise " + REOPEN_HINT, "nonWindow message")
+check(windowMissMessage(WindowMiss(shape: .noMatch(["Gemini", "Settings"]), fatal: nil, looks: 7, seconds: 10))
+      == "no Gemini main window found after 7 looks over 10s (windows listed: 'Gemini', 'Settings'; none is a Gemini window with a message box or sidebar: login/onboarding?); " + REOPEN_HINT, "noMatch message")
+check(REOPEN_HINT.contains("never reopens"), "never-reopen rule stated")
 
 if failures == 0 { print("OK") } else { print("\(failures) failures"); exit(1) }

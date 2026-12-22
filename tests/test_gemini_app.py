@@ -111,7 +111,10 @@ def test_no_visible_effect_by_construction():
     actions = set(re.findall(r"\bact\([^()]*?,\s*(\"AX\w+\")\)", main))
     assert actions == {'"AXScrollToVisible"'}, actions
     # The gate runs before the command dispatch, and a failed gate exits 6 with the VISIBLE message.
-    assert main.index("gate()\n\nswitch inv.cmd") > main.index("_ = mainWindow()")
+    # The window is resolved exactly once, the gate checks that window, and every command uses it.
+    assert main.index("let WINDOW = mainWindow()\ngate()\n\nswitch inv.cmd") >= 0
+    assert len(re.findall(r"\bmainWindow\(\)", main)) == 2, "mainWindow() defined once and called only before the gate"
+    assert main.index("func mainWindow()") < main.index("let WINDOW = mainWindow()")
     assert 'VISIBLE_MSG = "VISIBLE: Gemini window is on screen; minimise or hide it"' in core
     assert "EXIT_VISIBLE: Int32 = 6" in core and "print(VISIBLE_MSG); exit(EXIT_VISIBLE)" in main
 

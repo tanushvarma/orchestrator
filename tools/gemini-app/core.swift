@@ -177,53 +177,102 @@ final class UIGuard {
 
 // MARK: - Main window lookup
 
+/// An AX error reading Gemini's windows. `code` is the AXError raw value.
+struct AXFail: Error, Equatable {
+    let code: Int32
+    let what: String
+    var message: String { "\(what): AX error \(code)" }
+}
+/// AX errors that a retry cannot fix: the element is gone (Gemini quit), Accessibility is off, or
+/// the attribute does not exist. Anything else (-25204 cannot complete = timeout or busy app,
+/// -25200 failure) may be transient and is retried.
+let AX_FATAL: Set<Int32> = [-25201 /* illegal argument */, -25202 /* invalid element */, -25205 /* attribute unsupported */,
+                            -25208 /* not implemented */, -25211 /* API disabled */]
+/// One AXWindows entry as read through AX. `sameAsApp`: CFEqual to the application element.
+struct WindowEntry<W> {
+    let el: W
+    let role: String
+    let title: String
+    let sameAsApp: Bool
+    var isApp: Bool { sameAsApp || role == "AXApplication" }
+}
 /// What AXWindows held on one look, when no usable Gemini window was found in it.
 enum WindowsShape: Equatable {
-    case empty          // AXWindows empty or unreadable
-    case appOnly        // only non-window elements (Gemini lists the application element itself)
-    case noMatch        // real AXWindows, but none is the Gemini main window (login/onboarding?)
+    case empty                  // AXWindows empty (or no value)
+    case appOnly                // only the application element (CFEqual or role AXApplication)
+    case nonWindow([String])    // entries that are neither windows nor the app element: their roles
+    case noMatch([String])      // real windows, none the Gemini main window: their titles
+    case unreadable(String)     // a retryable AX error reading AXWindows or an entry
 }
-/// One read-only look at AXWindows: the main window, or the shape of what was there instead.
+/// One read-only look at AXWindows.
 enum WindowLook<W> {
     case found(W)
-    case missing(WindowsShape)
+    case missing(WindowsShape)  // retried until the deadline
+    case fatal(String)          // stops at once
 }
+/// Classifies one look. `hasMainUI` (a read-only walk) is only asked about AXWindow entries
+/// titled "Gemini…"; the application element never counts as a window.
+func classifyWindows<W>(terminated: Bool, listed: Result<[WindowEntry<W>], AXFail>, hasMainUI: (W) -> Bool) -> WindowLook<W> {
+    if terminated { return .fatal("Gemini is no longer running") }
+    let entries: [WindowEntry<W>]
+    switch listed {
+    case .failure(let f): return AX_FATAL.contains(f.code) ? .fatal(f.message) : .missing(.unreadable(f.message))
+    case .success(let e): entries = e
+    }
+    if entries.isEmpty { return .missing(.empty) }
+    let windows = entries.filter { $0.role == "AXWindow" && !$0.isApp }
+    for w in windows where w.title.hasPrefix("Gemini") && hasMainUI(w.el) { return .found(w.el) }
+    if !windows.isEmpty { return .missing(.noMatch(windows.map { $0.title })) }
+    let others = entries.filter { !$0.isApp }
+    return .missing(others.isEmpty ? .appOnly : .nonWindow(others.map { $0.role.isEmpty ? "(no role)" : $0.role }))
+}
+
 struct WindowMiss: Error, Equatable {
-    let shape: WindowsShape  // what the last look saw
+    let shape: WindowsShape?  // what the last look saw; nil after a fatal look
+    let fatal: String?
     let looks: Int
     let seconds: Double
 }
 /// While Gemini generates with its window minimised, AXWindows can transiently hold only the
-/// application element (seen 2026-12-20, mid-generation). So a miss is looked at again,
-/// `retries` more times `interval` seconds apart, before it counts. `look` must be read-only.
-/// Finder, wait and clock are injected so the logic is unit tested without Accessibility.
-func findWindow<W>(retries: Int = 6, interval: Double = 1.75, look: () -> WindowLook<W>,
-                   wait: (Double) -> Void, clock: () -> Double) -> Result<W, WindowMiss> {
-    let start = clock()
+/// application element (seen 2026-12-20, mid-generation). So a miss is looked at again, every
+/// `interval` seconds, until `budget` seconds have passed on the (monotonic) clock; a wait never
+/// runs past the deadline, and each look is told how long it may take (its AX messaging timeout),
+/// at least `minLook`. A fatal look stops at once. `look` must be read-only. Look, wait and clock
+/// are injected so this is unit tested without Accessibility.
+func findWindow<W>(budget: Double = 10, interval: Double = 1.75, minLook: Double = 0.25,
+                   look: (_ timeout: Double) -> WindowLook<W>, wait: (Double) -> Void,
+                   clock: () -> Double) -> Result<W, WindowMiss> {
+    let start = clock(), deadline = start + budget
     var looks = 0
     while true {
         looks += 1
-        switch look() {
+        switch look(max(deadline - clock(), minLook)) {
         case .found(let w): return .success(w)
+        case .fatal(let why):
+            return .failure(WindowMiss(shape: nil, fatal: why, looks: looks, seconds: clock() - start))
         case .missing(let shape):
-            if looks > retries {
-                return .failure(WindowMiss(shape: shape, looks: looks, seconds: clock() - start))
-            }
+            let left = deadline - clock()
+            if left <= 0 { return .failure(WindowMiss(shape: shape, fatal: nil, looks: looks, seconds: clock() - start)) }
+            wait(min(interval, left))
         }
-        wait(interval)
     }
 }
 
 let REOPEN_HINT = "the driver never reopens it. Open it yourself, then minimise it (Cmd-M) instead of closing it; see tools/gemini-app/TEST.md"
 func windowMissMessage(_ m: WindowMiss) -> String {
+    if let why = m.fatal { return "cannot look for the Gemini window (\(why)); not retrying" }
     let after = "after \(m.looks) looks over \(String(format: "%.0f", m.seconds))s"
-    switch m.shape {
+    switch m.shape ?? .empty {
     case .empty:
         return "the Gemini window is closed (AXWindows empty \(after)); \(REOPEN_HINT)"
     case .appOnly:
         return "no Gemini window found \(after) (AXWindows lists only the application element): the window is closed, or Accessibility is still not reporting it mid-generation; if the window is minimised, re-run in a moment. Otherwise \(REOPEN_HINT)"
-    case .noMatch:
-        return "no Gemini main window found \(after) (a window is listed but shows no message box or sidebar: login/onboarding?); \(REOPEN_HINT)"
+    case .nonWindow(let roles):
+        return "no Gemini window found \(after) (AXWindows lists no window, only: \(roles.joined(separator: ", "))); if the window is minimised, re-run in a moment. Otherwise \(REOPEN_HINT)"
+    case .noMatch(let titles):
+        return "no Gemini main window found \(after) (windows listed: \(titles.map { "'\($0)'" }.joined(separator: ", ")); none is a Gemini window with a message box or sidebar: login/onboarding?); \(REOPEN_HINT)"
+    case .unreadable(let why):
+        return "cannot read Gemini's windows \(after) (\(why)); Gemini may be hung or busy; re-run in a moment"
     }
 }
 
