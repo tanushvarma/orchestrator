@@ -94,6 +94,48 @@ def _ledger_lock():
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
+TERMINAL_STATUSES = ("merged", "cleaned")
+
+
+def mutate_ledger(mutate: Callable[[dict], object]) -> object:
+    """Reload the whole ledger under the lock, apply `mutate` in place, save.
+
+    The only way to write a ledger other than mutate_task: never save a snapshot
+    loaded outside the lock, and never run a subprocess inside `mutate`.
+    """
+    with _ledger_lock():
+        ledger = load_ledger()
+        ledger.setdefault("tasks", {})
+        result = mutate(ledger)
+        save_ledger(ledger)
+        return result
+
+
+def write_own_fields(task_rec: dict, fields: dict, *, revive: bool = False) -> None:
+    """Merge a writer's own `fields` into `task_rec` and the current ledger record.
+
+    Fields owned by others (review_count, review_reserved, pr_url, ...) are left alone.
+    A missing record is re-inserted in full from `task_rec`, since a process on older
+    code may have erased it. A merged or cleaned record keeps its status unless `revive`
+    (explicit commands: the start of a run, merge, cleanup), so a late worker update
+    cannot bring it back.
+    """
+    task_rec.update(fields)
+    task_id = task_rec["task_id"]
+
+    def _apply(ledger: dict) -> None:
+        current = ledger["tasks"].get(task_id)
+        if current is None:
+            ledger["tasks"][task_id] = dict(task_rec)
+            return
+        update = dict(fields)
+        if not revive and current.get("status") in TERMINAL_STATUSES:
+            update.pop("status", None)
+        current.update(update)
+
+    mutate_ledger(_apply)
+
+
 def mutate_task(task_id: str, mutate: Callable[[dict], object]) -> tuple[bool, object]:
     """Reload the ledger under the lock, apply `mutate` to one task in place, save.
 
@@ -700,7 +742,6 @@ def write_relay_handoff(
 def run_worker_with_context_guard(
     *,
     cfg: dict,
-    ledger: dict,
     task_rec: dict,
     worktree: Path,
     initial_prompt: str,
@@ -728,38 +769,43 @@ def run_worker_with_context_guard(
     initial_model = model or task_rec.get("model")
     initial_ctx_window = resolve_context_window(initial_model, cfg)
 
-    task_rec["status"] = "running"
-    task_rec["turns"] = current_turn
-    task_rec["relays"] = total_relays
-    task_rec["context_budget_tokens"] = context_budget_tokens
+    # Every write below merges only the worker's own fields into the current record.
+    start_fields: dict = {
+        "status": "running",
+        "turns": current_turn,
+        "relays": total_relays,
+        "context_budget_tokens": context_budget_tokens,
+    }
     if initial_model:
-        task_rec["model"] = initial_model
-    task_rec["context_window_tokens"] = initial_ctx_window
-    task_rec["last_context_tokens"] = 0
-    task_rec["last_context_pct"] = 0.0
-    task_rec["needs_reset"] = False
-    task_rec["updated_at"] = now_iso()
-    ledger["tasks"][task_id] = task_rec
-    save_ledger(ledger)
+        start_fields["model"] = initial_model
+    start_fields.update(
+        {
+            "context_window_tokens": initial_ctx_window,
+            "last_context_tokens": 0,
+            "last_context_pct": 0.0,
+            "needs_reset": False,
+            "updated_at": now_iso(),
+        }
+    )
+    write_own_fields(task_rec, start_fields, revive=True)
 
     def _on_live_update(update: dict) -> None:
-        task_rec["status"] = "running"
+        live_fields: dict = {"status": "running"}
         if update.get("model"):
-            task_rec["model"] = update["model"]
+            live_fields["model"] = update["model"]
         if update.get("context_window_tokens"):
-            task_rec["context_window_tokens"] = int(update["context_window_tokens"])
-        task_rec["last_context_tokens"] = int(update.get("last_context_tokens", 0))
-        task_rec["last_context_pct"] = float(update.get("last_context_pct", 0.0))
-        task_rec["relays"] = total_relays
-        task_rec["updated_at"] = now_iso()
-        save_ledger(ledger)
+            live_fields["context_window_tokens"] = int(update["context_window_tokens"])
+        live_fields["last_context_tokens"] = int(update.get("last_context_tokens", 0))
+        live_fields["last_context_pct"] = float(update.get("last_context_pct", 0.0))
+        live_fields["relays"] = total_relays
+        live_fields["updated_at"] = now_iso()
+        write_own_fields(task_rec, live_fields)
 
     while True:
-        task_rec["turns"] = current_turn
-        task_rec["status"] = "running"
-        task_rec["relays"] = total_relays
-        task_rec["updated_at"] = now_iso()
-        save_ledger(ledger)
+        write_own_fields(
+            task_rec,
+            {"turns": current_turn, "status": "running", "relays": total_relays, "updated_at": now_iso()},
+        )
 
         payload = run_claude_worker(
             worktree=worktree,
@@ -783,18 +829,21 @@ def run_worker_with_context_guard(
         )
         pct = (tokens / ctx_window * 100.0) if ctx_window else 0.0
 
+        # Written together with the outcome fields below.
+        run_fields: dict = {}
         if payload.get("_model"):
-            task_rec["model"] = payload["_model"]
-        task_rec["context_window_tokens"] = ctx_window
-        task_rec["last_context_tokens"] = tokens
-        task_rec["last_context_pct"] = round(pct, 2)
-        task_rec["session_id"] = payload.get("session_id") or task_rec.get("session_id")
-        task_rec["total_cost_usd"] = round(
+            run_fields["model"] = payload["_model"]
+        run_fields["context_window_tokens"] = ctx_window
+        run_fields["last_context_tokens"] = tokens
+        run_fields["last_context_pct"] = round(pct, 2)
+        run_fields["session_id"] = payload.get("session_id") or task_rec.get("session_id")
+        run_fields["total_cost_usd"] = round(
             float(task_rec.get("total_cost_usd", 0.0)) + float(payload.get("total_cost_usd") or 0.0),
             4,
         )
-        task_rec["last_log"] = payload.get("_log_path")
-        task_rec["updated_at"] = now_iso()
+        run_fields["last_log"] = payload.get("_log_path")
+        run_fields["updated_at"] = now_iso()
+        task_rec.update(run_fields)
 
         if payload.get("_stopped_by_ctx_guard"):
             handoff_index = total_relays + 1
@@ -811,7 +860,7 @@ def run_worker_with_context_guard(
                 brief=brief,
                 feedback=feedback,
             )
-            task_rec["last_handoff"] = str(handoff_path)
+            run_fields["last_handoff"] = str(handoff_path)
             live_log = LOGS_DIR / f"{task_id}.live.log"
 
             if relays_this_call < max_relays:
@@ -819,15 +868,20 @@ def run_worker_with_context_guard(
                 total_relays += 1
                 current_turn += 1
 
-                task_rec["relays"] = total_relays
-                task_rec["turns"] = current_turn
-                task_rec["session_id"] = None
-                task_rec["last_context_tokens"] = 0
-                task_rec["last_context_pct"] = 0.0
-                task_rec["needs_reset"] = False
-                task_rec["status"] = "running"
-                task_rec["updated_at"] = now_iso()
-                save_ledger(ledger)
+                write_own_fields(
+                    task_rec,
+                    {
+                        **run_fields,
+                        "relays": total_relays,
+                        "turns": current_turn,
+                        "session_id": None,
+                        "last_context_tokens": 0,
+                        "last_context_pct": 0.0,
+                        "needs_reset": False,
+                        "status": "running",
+                        "updated_at": now_iso(),
+                    },
+                )
 
                 try:
                     with live_log.open("a", encoding="utf-8") as lf:
@@ -854,20 +908,30 @@ def run_worker_with_context_guard(
             except OSError:
                 pass
 
-            task_rec["relays"] = total_relays
-            task_rec["status"] = "paused_ctx"
-            task_rec["needs_reset"] = True
-            task_rec["updated_at"] = now_iso()
-            save_ledger(ledger)
+            write_own_fields(
+                task_rec,
+                {
+                    **run_fields,
+                    "relays": total_relays,
+                    "status": "paused_ctx",
+                    "needs_reset": True,
+                    "updated_at": now_iso(),
+                },
+            )
             return payload, relays_this_call
 
         is_err = bool(payload.get("is_error")) or payload.get("_returncode", 0) != 0
         needs_reset = context_over_budget(tokens, context_budget_tokens)
-        task_rec["relays"] = total_relays
-        task_rec["status"] = "error" if is_err else "in_review"
-        task_rec["needs_reset"] = needs_reset
-        task_rec["updated_at"] = now_iso()
-        save_ledger(ledger)
+        write_own_fields(
+            task_rec,
+            {
+                **run_fields,
+                "relays": total_relays,
+                "status": "error" if is_err else "in_review",
+                "needs_reset": needs_reset,
+                "updated_at": now_iso(),
+            },
+        )
         return payload, relays_this_call
 
 
@@ -908,12 +972,9 @@ def resolve_budget_arg(args: argparse.Namespace, cfg: dict) -> int:
 
 def cmd_spawn(args: argparse.Namespace) -> None:
     cfg = load_config()
-    ledger = load_ledger()
     repo, repo_path = resolve_repo(cfg, args.repo)
 
     task_id = f"{args.repo}-{args.slug}"
-    if task_id in ledger["tasks"] and ledger["tasks"][task_id].get("status") not in ("merged", "cleaned"):
-        sys.exit(f"Active task '{task_id}' already exists. Use 'orch resume' or 'orch cleanup' first.")
 
     base_branch = args.base or repo.get("default_branch") or "main"
     # Fallback to current HEAD if base_branch doesn't exist locally
@@ -924,16 +985,6 @@ def cmd_spawn(args: argparse.Namespace) -> None:
 
     branch = f"orch/{args.slug}"
     worktree = repo_path / ".worktrees" / args.slug
-    ensure_worktree_excluded(repo_path)
-
-    if worktree.exists():
-        sys.exit(f"Worktree path already exists: {worktree}")
-
-    worktree.parent.mkdir(parents=True, exist_ok=True)
-    # Create branch & worktree
-    wt_res = run(["git", "worktree", "add", "-b", branch, str(worktree), base_branch], cwd=repo_path, check=False)
-    if wt_res.returncode != 0:
-        sys.exit(f"Failed to create worktree:\n{wt_res.stderr}")
 
     brief = read_text_or_file(args.brief)
     worker_prompt = build_worker_prompt(branch, base_branch, brief, repo.get("test_cmd"))
@@ -968,10 +1019,52 @@ def cmd_spawn(args: argparse.Namespace) -> None:
         "created_at": now_iso(),
         "updated_at": now_iso(),
     }
+    inserted = dict(task_rec)
+
+    # Check for an active task and claim the slug in one locked step, before any
+    # worktree exists, so two spawns of the same slug cannot both pass.
+    def _claim(ledger: dict) -> tuple[bool, dict | None]:
+        previous = ledger["tasks"].get(task_id)
+        if previous is not None and previous.get("status") not in TERMINAL_STATUSES:
+            return False, None
+        ledger["tasks"][task_id] = dict(inserted)
+        return True, previous
+
+    claimed, replaced = mutate_ledger(_claim)  # type: ignore[misc]
+    if not claimed:
+        sys.exit(f"Active task '{task_id}' already exists. Use 'orch resume' or 'orch cleanup' first.")
+
+    def _release() -> None:
+        """Undo only this call's claim: drop the record it inserted or restore the one it replaced."""
+
+        def _undo(ledger: dict) -> None:
+            current = ledger["tasks"].get(task_id)
+            if current is None or current.get("created_at") != inserted["created_at"]:
+                return  # not ours any more
+            if replaced is None:
+                del ledger["tasks"][task_id]
+            else:
+                ledger["tasks"][task_id] = replaced
+
+        mutate_ledger(_undo)
+
+    try:
+        ensure_worktree_excluded(repo_path)
+
+        if worktree.exists():
+            sys.exit(f"Worktree path already exists: {worktree}")
+
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        # Create branch & worktree
+        wt_res = run(["git", "worktree", "add", "-b", branch, str(worktree), base_branch], cwd=repo_path, check=False)
+        if wt_res.returncode != 0:
+            sys.exit(f"Failed to create worktree:\n{wt_res.stderr}")
+    except BaseException:
+        _release()
+        raise
 
     payload, relays_used = run_worker_with_context_guard(
         cfg=cfg,
-        ledger=ledger,
         task_rec=task_rec,
         worktree=worktree,
         initial_prompt=worker_prompt,
@@ -1051,7 +1144,6 @@ def cmd_resume(args: argparse.Namespace) -> None:
 
     payload, relays_used = run_worker_with_context_guard(
         cfg=cfg,
-        ledger=ledger,
         task_rec=task,
         worktree=worktree,
         initial_prompt=prompt,
@@ -1644,12 +1736,11 @@ def cmd_merge(args: argparse.Namespace) -> None:
             cwd=wt,
         ).stdout.strip()
     print(pr_url)
-    task["pr_url"] = pr_url
 
+    # The git and gh work above and below runs outside the lock; only merge's own
+    # fields are written, into the current record.
     if args.open:
-        task["status"] = "pr_open"
-        task["updated_at"] = now_iso()
-        save_ledger(ledger)
+        write_own_fields(task, {"pr_url": pr_url, "status": "pr_open", "updated_at": now_iso()}, revive=True)
         _close_worker_tmux_window(args.task_id)
         return
 
@@ -1666,12 +1757,11 @@ def cmd_merge(args: argparse.Namespace) -> None:
     run(["git", "fetch", "origin", base], cwd=repo_path, check=False)
     _close_worker_tmux_window(args.task_id)
 
-    task["status"] = "merged"
-    task["updated_at"] = now_iso()
-    save_ledger(ledger)
+    merged_fields: dict = {"pr_url": pr_url, "status": "merged", "updated_at": now_iso()}
     if leftovers:
-        task["cleanup_leftovers"] = leftovers
-        save_ledger(ledger)
+        merged_fields["cleanup_leftovers"] = leftovers
+    write_own_fields(task, merged_fields, revive=True)
+    if leftovers:
         print(f"Merged {pr_url} into {base}. Cleanup incomplete, remove manually or run `orch cleanup {args.task_id}`: " + ", ".join(leftovers))
     else:
         print(f"Merged {pr_url} into {base} and cleaned up worktree.")
@@ -1692,9 +1782,7 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
     run(["git", "branch", "-D", branch], cwd=repo_path, check=False)
     _close_worker_tmux_window(args.task_id)
 
-    task["status"] = "cleaned"
-    task["updated_at"] = now_iso()
-    save_ledger(ledger)
+    write_own_fields(task, {"status": "cleaned", "updated_at": now_iso()}, revive=True)
     print(f"Cleaned up {args.task_id} ({branch}).")
 
 
