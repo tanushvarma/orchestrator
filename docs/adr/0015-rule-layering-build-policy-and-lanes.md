@@ -1,6 +1,6 @@
 # ADR 0015: Rule layering, build policy, lanes and tracks
 
-- **Status:** Accepted
+- **Status:** Accepted (amended 2026-12-26)
 - **Date:** 2026-12-12
 - **Supersedes:** the tiered-review decision of ADR 0004 (decision 1), the notification and handoff parts of ADR 0009 (decision 4), and the Cursor second-opinion part of ADR 0014 (decision 3).
 
@@ -39,3 +39,8 @@ The same rules (tracks, reviewer routing, merge policy, heavy jobs, grilling) we
 - Workers get the PR, heavy-slot and data rules even without the Skill tool.
 - The tiered Codex + Cursor panel of ADR 0004 is gone; its read-only Cursor hardening still applies whenever Cursor runs as a fallback.
 - Track choice and the 2-week batch cadence are enforced by policy, not code.
+
+## Amendments
+- **2026-12-26, grilling:** the Medium track now includes a `grill-with-docs` session on the draft plan, before the Codex plan check. Small stays ungrilled.
+- **2026-12-26, reviews:** every track gets one review pass: agy PRO, then Codex, blind to each other. If agy fails, Codex still runs. CodeRabbit still runs last on correctness-core diffs. This replaces "Codex pass 1" and "passes 1 and 2" in decision 3 and "Pass 2" in decision 6.
+- **Decision 5, changed by ADR 0016:** agy now runs a blind first-check before every Codex job.
