@@ -39,3 +39,7 @@ The same rules (tracks, reviewer routing, merge policy, heavy jobs, grilling) we
 - Workers get the PR, heavy-slot and data rules even without the Skill tool.
 - The tiered Codex + Cursor panel of ADR 0004 is gone; its read-only Cursor hardening still applies whenever Cursor runs as a fallback.
 - Track choice and the 2-week batch cadence are enforced by policy, not code.
+
+## Amendments
+- **2026-12-26, grilling:** the Medium track now includes a `grill-with-docs` session on the draft plan, before the Codex plan check. Small stays ungrilled.
+- **2026-12-26, reviews:** every track gets one review pass (agy PRO, then Codex, ADR 0016). "Codex passes 1 and 2" above no longer applies.
