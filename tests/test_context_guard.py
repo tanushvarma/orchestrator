@@ -8,60 +8,92 @@ from pathlib import Path
 import pytest
 
 GUARD = Path(__file__).resolve().parent.parent / "bin" / "context-guard"
+COMPACTED = {"type": "system", "subtype": "compact_boundary", "isSidechain": False}
+
+
+def call(tokens, **extra):
+    usage = {"input_tokens": 10, "cache_read_input_tokens": tokens - 10}
+    return {"type": "assistant", "message": {"usage": usage}, **extra}
+
+
+def tool_result(size):
+    return {"type": "user", "message": {"content": "x" * size}}
 
 
 @pytest.fixture
 def guard(tmp_path):
+    """Append entries to one session's transcript, run the hook, return its parsed output."""
     transcript = tmp_path / "t.jsonl"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("CTX_GUARD_")}
-    env["TMPDIR"] = str(tmp_path)
+    transcript.touch()
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("CTX_GUARD_")}
+    base_env["TMPDIR"] = str(tmp_path)
 
-    def run(tokens=None, event="PostToolUse", after=(), raw=None, **extra):
-        if tokens is not None:
-            usage = {"input_tokens": 10, "cache_read_input_tokens": tokens - 10}
-            entries = [{"message": {"usage": usage}}, *after]
-            transcript.write_text("".join(json.dumps(e) + "\n" for e in entries))
-        hook = {"session_id": "s", "hook_event_name": event, "transcript_path": str(transcript), **extra}
-        r = subprocess.run([sys.executable, str(GUARD)], input=raw or json.dumps(hook),
-                           capture_output=True, text=True, env=env)
-        assert (r.returncode, r.stderr) == (0, "")
-        return json.loads(r.stdout) if r.stdout else None
+    def run(*entries, parallel=1, raw=None, env=None, **fields):
+        with transcript.open("a") as f:
+            f.writelines(json.dumps(e) + "\n" for e in entries)
+        hook = {"session_id": "s", "hook_event_name": "PostToolUse", "transcript_path": str(transcript), **fields}
+        procs = [subprocess.Popen([sys.executable, str(GUARD)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True, env={**base_env, **(env or {})})
+                 for _ in range(parallel)]
+        for p in procs:
+            p.stdin.write(raw or json.dumps(hook))
+            p.stdin.flush()
+        results = [p.communicate() for p in procs]
+        assert all(p.returncode == 0 for p in procs) and not any(err for _, err in results)
+        outs = [json.loads(out) for out, _ in results if out]
+        return outs if parallel > 1 else (outs or [None])[0]
 
     return run
 
 
 def test_warns_once_per_threshold_then_every_20k(guard):
-    fired = [n for n in (79_999, 80_000, 119_999, 120_000, 139_999, 140_000, 150_000) if guard(n)]
+    fired = [n for n in (79_999, 80_000, 119_999, 120_000, 139_999, 140_000, 150_000) if guard(call(n))]
     assert fired == [80_000, 120_000, 140_000]
-
-
-def test_rearms_after_context_shrinks(guard):
-    assert guard(130_000)
-    assert guard(30_000) is None
-    assert guard(85_000)
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "PostToolUse"])
 def test_output_shape_and_handoff_instruction(guard, event):
-    out = guard(125_000, event=event)
+    out = guard(call(125_000), hook_event_name=event)
     assert out["systemMessage"] == "Context 125k/120k"
     assert out["hookSpecificOutput"]["hookEventName"] == event
     assert "/handoff" in out["hookSpecificOutput"]["additionalContext"]
 
 
-def test_subagent_call_is_ignored_and_does_not_use_up_the_warning(guard):
-    assert guard(130_000, agent_id="a1") is None
-    assert guard(130_000)
+def test_parallel_hooks_warn_once(guard):
+    assert len(guard(call(125_000), parallel=8)) == 1
 
 
-def test_sidechain_usage_is_ignored(guard):
-    assert guard(50_000, after=[{"isSidechain": True, "message": {"usage": {"input_tokens": 500_000}}}]) is None
+def test_usage_from_before_compaction_is_ignored(guard):
+    assert guard(call(125_000), COMPACTED, hook_event_name="UserPromptSubmit") is None
 
 
-def test_finds_usage_behind_a_large_tool_result(guard):
-    assert guard(90_000, after=[{"message": {"content": "x" * 1_000_000}}])
+def test_rearms_after_compaction(guard):
+    assert guard(call(145_000))
+    assert guard(COMPACTED) is None
+    assert guard(call(85_000))
 
 
-def test_bad_input_stays_silent(guard):
+def test_rearms_when_context_shrinks_but_stays_over_the_first_threshold(guard):
+    assert guard(call(145_000))
+    assert guard(call(85_000)) is None
+    assert guard(call(125_000))
+
+
+def test_subagent_activity_is_ignored_and_does_not_use_up_the_warning(guard):
+    assert guard(call(50_000), call(500_000, isSidechain=True)) is None
+    assert guard(call(130_000), agent_id="a1") is None
+    assert guard()
+
+
+def test_oversized_tool_result_neither_hides_usage_nor_resets_warnings(guard):
+    assert guard(call(125_000), tool_result(5_000_000))
+    assert guard(tool_result(5_000_000)) is None
+
+
+def test_bad_input_stays_silent_and_does_not_use_up_the_warning(guard):
+    assert guard() is None  # empty transcript
     assert guard(raw="not json") is None
     assert guard(transcript_path="/nope") is None
+    assert guard(call(125_000), raw=json.dumps({"session_id": "s"})) is None
+    assert guard(env={"CTX_GUARD_STOP": "120k"}) is None
+    assert guard({"type": "assistant", "message": {"usage": "odd"}})

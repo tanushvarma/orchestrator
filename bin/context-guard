@@ -5,62 +5,76 @@ Uses the token usage the transcript records for the last API call, not a charact
 Warns once at WARN, once at STOP, then again every STEP tokens. Any error stays silent, so a
 broken guard never blocks a session. Budget numbers: ADR 0010.
 """
+import fcntl
 import json
 import os
 import sys
 import tempfile
 
-WARN = int(os.environ.get("CTX_GUARD_WARN", 80_000))
-STOP = int(os.environ.get("CTX_GUARD_STOP", 120_000))
+WARN = 80_000
+STOP = 120_000
 STEP = 20_000
 USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
 def context_tokens(path):
-    """Context size at the last main-thread API call, read from the transcript's tail."""
+    """Context size at the last main-thread API call, read from the transcript's tail.
+
+    0 means freshly compacted with no call since; None means no usage was found.
+    """
     size = os.path.getsize(path)
-    for span in (400_000, 4_000_000):
+    for span in (400_000, 4_000_000, size):
         with open(path, "rb") as f:
             f.seek(max(0, size - span))
             lines = f.read().splitlines()
         for line in reversed(lines):
-            if b'"usage"' not in line:
+            if b'"usage"' not in line and b'"compact_boundary"' not in line:
                 continue
             try:
                 entry = json.loads(line)
-            except ValueError:
+                if entry.get("isSidechain"):
+                    continue
+                if entry.get("subtype") == "compact_boundary":
+                    return 0
+                if entry.get("type") != "assistant":
+                    continue
+                tokens = sum(entry["message"]["usage"].get(k) or 0 for k in USAGE_KEYS)
+            except (ValueError, KeyError, TypeError, AttributeError):
                 continue
-            message = entry.get("message")
-            usage = message.get("usage") if isinstance(message, dict) else None
-            if usage and not entry.get("isSidechain"):
-                tokens = sum(usage.get(k) or 0 for k in USAGE_KEYS)
-                if tokens:
-                    return tokens
-    return 0
+            if tokens:
+                return tokens
+        if span >= size:
+            return None
+
+
+def crossed(session_id, level):
+    """Record the session's warning level; True if it rose. Locked: PostToolUse hooks run in parallel."""
+    path = os.path.join(tempfile.gettempdir(), "ctx-guard-" + os.path.basename(session_id))
+    with open(path, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.seek(0)
+        last = int(f.read() or 0)
+        if level != last:  # a lower level re-arms the warnings above it
+            f.truncate(0)
+            f.write(str(level))
+        return level > last
 
 
 def main():
     hook = json.load(sys.stdin)
     if hook.get("agent_id"):  # subagent call: transcript_path is the parent's
         return
+    event, session_id = hook["hook_event_name"], hook["session_id"]
+    warn = int(os.environ.get("CTX_GUARD_WARN", WARN))
+    stop = int(os.environ.get("CTX_GUARD_STOP", STOP))
     tokens = context_tokens(hook["transcript_path"])
-    state = os.path.join(tempfile.gettempdir(), "ctx-guard-" + os.path.basename(hook["session_id"]))
-    if tokens < WARN:  # new or compacted context: re-arm
-        if os.path.exists(state):
-            os.remove(state)
+    if tokens is None:
         return
-    level = WARN if tokens < STOP else STOP + (tokens - STOP) // STEP * STEP
-    try:
-        with open(state) as f:
-            last = int(f.read())
-    except (OSError, ValueError):
-        last = 0
-    if level <= last:
+    level = 0 if tokens < warn else warn if tokens < stop else stop + (tokens - stop) // STEP * STEP
+    if not crossed(session_id, level):
         return
-    with open(state, "w") as f:
-        f.write(str(level))
-    used, budget = f"{tokens // 1000}k", f"{STOP // 1000}k"
-    if level < STOP:
+    used, budget = f"{tokens // 1000}k", f"{stop // 1000}k"
+    if level < stop:
         text = f"Context is {used} tokens (budget {budget}). Finish in-flight work; start no new multi-step work."
     else:
         text = (
@@ -70,7 +84,7 @@ def main():
         )
     print(json.dumps({
         "systemMessage": f"Context {used}/{budget}",
-        "hookSpecificOutput": {"hookEventName": hook["hook_event_name"], "additionalContext": text},
+        "hookSpecificOutput": {"hookEventName": event, "additionalContext": text},
     }))
 
 
