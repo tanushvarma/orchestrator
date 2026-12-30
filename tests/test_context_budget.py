@@ -19,7 +19,7 @@ def _load(name, fname):
 orch = _load("orch_mod", "orch")
 hud = _load("orch_hud_mod", "orch-hud")
 
-CFG = {"context_budget_tokens": 120000, "context_window_tokens": 1000000}
+CFG = {"context_budget_tokens": 300000, "context_window_tokens": 1000000}
 
 
 def test_over_budget_boundaries():
@@ -37,13 +37,13 @@ def test_budget_independent_of_window():
 def test_task_budget_explicit_and_legacy():
     assert orch.task_context_budget({"context_budget_tokens": 50_000}, CFG) == 50_000
     legacy = {"max_context_pct": 28.0, "context_window_tokens": 1000000}
-    assert orch.task_context_budget(legacy, CFG) == 120_000
-    assert orch.task_context_budget(legacy, {}) == orch.DEFAULT_CONTEXT_BUDGET_TOKENS == 120_000
+    assert orch.task_context_budget(legacy, CFG) == 300_000
+    assert orch.task_context_budget(legacy, {}) == orch.DEFAULT_CONTEXT_BUDGET_TOKENS == 300_000
 
 
 def test_resolve_budget_arg():
     ns = argparse.Namespace(context_budget_tokens=None)
-    assert orch.resolve_budget_arg(ns, CFG) == 120_000
+    assert orch.resolve_budget_arg(ns, CFG) == 300_000
     ns = argparse.Namespace(context_budget_tokens=90_000)
     assert orch.resolve_budget_arg(ns, CFG) == 90_000
 
@@ -70,5 +70,5 @@ def test_hp_label_format():
 
 def test_no_stale_pct_constants():
     assert not hasattr(hud, "DEFAULT_WARN_CTX_PCT")
-    assert hud.DEFAULT_CONTEXT_BUDGET_TOKENS == 120_000
-    assert hud.DEFAULT_CONTEXT_WARN_TOKENS == 80_000
+    assert hud.DEFAULT_CONTEXT_BUDGET_TOKENS == 300_000
+    assert hud.DEFAULT_CONTEXT_WARN_TOKENS == 200_000

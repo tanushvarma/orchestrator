@@ -47,46 +47,46 @@ def guard(tmp_path):
 
 
 def test_warns_once_per_threshold_then_every_20k(guard):
-    fired = [n for n in (79_999, 80_000, 119_999, 120_000, 139_999, 140_000, 150_000) if guard(call(n))]
-    assert fired == [80_000, 120_000, 140_000]
+    fired = [n for n in (199_999, 200_000, 299_999, 300_000, 319_999, 320_000, 330_000) if guard(call(n))]
+    assert fired == [200_000, 300_000, 320_000]
 
 
 @pytest.mark.parametrize("event", ["UserPromptSubmit", "PostToolUse"])
 def test_output_shape_and_handoff_instruction(guard, event):
-    out = guard(call(125_000), hook_event_name=event)
-    assert out["systemMessage"] == "Context 125k/120k"
+    out = guard(call(305_000), hook_event_name=event)
+    assert out["systemMessage"] == "Context 305k/300k"
     assert out["hookSpecificOutput"]["hookEventName"] == event
     assert "/handoff" in out["hookSpecificOutput"]["additionalContext"]
 
 
 def test_parallel_hooks_warn_once(guard):
-    assert len(guard(call(125_000), parallel=8)) == 1
+    assert len(guard(call(305_000), parallel=8)) == 1
 
 
 def test_usage_from_before_compaction_is_ignored(guard):
-    assert guard(call(125_000), COMPACTED, hook_event_name="UserPromptSubmit") is None
+    assert guard(call(305_000), COMPACTED, hook_event_name="UserPromptSubmit") is None
 
 
 def test_rearms_after_compaction(guard):
-    assert guard(call(145_000))
+    assert guard(call(325_000))
     assert guard(COMPACTED) is None
-    assert guard(call(85_000))
+    assert guard(call(205_000))
 
 
 def test_rearms_when_context_shrinks_but_stays_over_the_first_threshold(guard):
-    assert guard(call(145_000))
-    assert guard(call(85_000)) is None
-    assert guard(call(125_000))
+    assert guard(call(325_000))
+    assert guard(call(205_000)) is None
+    assert guard(call(305_000))
 
 
 def test_subagent_activity_is_ignored_and_does_not_use_up_the_warning(guard):
     assert guard(call(50_000), call(500_000, isSidechain=True)) is None
-    assert guard(call(130_000), agent_id="a1") is None
+    assert guard(call(310_000), agent_id="a1") is None
     assert guard()
 
 
 def test_oversized_tool_result_neither_hides_usage_nor_resets_warnings(guard):
-    assert guard(call(125_000), tool_result(5_000_000))
+    assert guard(call(305_000), tool_result(5_000_000))
     assert guard(tool_result(5_000_000)) is None
 
 
@@ -94,6 +94,6 @@ def test_bad_input_stays_silent_and_does_not_use_up_the_warning(guard):
     assert guard() is None  # empty transcript
     assert guard(raw="not json") is None
     assert guard(transcript_path="/nope") is None
-    assert guard(call(125_000), raw=json.dumps({"session_id": "s"})) is None
-    assert guard(env={"CTX_GUARD_STOP": "120k"}) is None
+    assert guard(call(305_000), raw=json.dumps({"session_id": "s"})) is None
+    assert guard(env={"CTX_GUARD_STOP": "300k"}) is None
     assert guard({"type": "assistant", "message": {"usage": "odd"}})

@@ -29,8 +29,8 @@ LEDGER_LOCK_FILE = STATE_DIR / "ledger.lock"
 MODEL_WINDOWS_FILE = STATE_DIR / "model_windows.json"
 
 # Absolute context policy, independent of the model's real window.
-DEFAULT_CONTEXT_BUDGET_TOKENS = 120_000
-DEFAULT_CONTEXT_WARN_TOKENS = 80_000
+DEFAULT_CONTEXT_BUDGET_TOKENS = 300_000
+DEFAULT_CONTEXT_WARN_TOKENS = 200_000
 
 # agy first-check that runs (blind) before every Codex review (ADR 0016).
 EXT_AGENT_BIN = Path.home() / ".claude" / "bin" / "ext-agent"

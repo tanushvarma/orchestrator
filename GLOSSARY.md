@@ -1,6 +1,6 @@
 # Orchestrator Glossary
 
-Domain terms for the multi-repo orchestrator. Current setup: tmux + `orch` (ADR 0009), Claude orchestrating (ADR 0014), a 120k-token budget (ADR 0010) and the build policy (ADR 0015).
+Domain terms for the multi-repo orchestrator. Current setup: tmux + `orch` (ADR 0009), Claude orchestrating (ADR 0014), a 300k-token budget (ADR 0010) and the build policy (ADR 0015).
 
 ## Orchestrator Session
 The Claude session on the `orchestrator` project acting as Product Owner / Project Manager. It plans, grills, writes ADRs, and delegates all code writing to Worker Sessions.
@@ -9,7 +9,7 @@ The Claude session on the `orchestrator` project acting as Product Owner / Proje
 A Claude Code session the orchestrator starts for one piece of work, on its own worktree and branch. It sees only its task brief plus the always-on worker rules.
 
 ## Context Guard
-The hard stop on a Worker Session once its context reaches the absolute token budget (120k by default), with a warning at 80k. The same numbers apply whatever the model's window.
+The hard stop on a Worker Session once its context reaches the absolute token budget (300k by default), with a warning at 200k. The same numbers apply whatever the model's window.
 
 ## Auto-Handoff Relay
 Starting a fresh Worker Session after a guard stop, on the same worktree and branch, continuing from a relay handoff note plus the original brief.

@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-10
 - **Supersedes:** the `max_context_pct` threshold in ADR 0006 (28%) and the 28% figures in ADRs 0007/0008. The live-guard mechanism from ADR 0006 itself stays.
+- **Amended 2026-12-29:** budget raised to 300k tokens, warning to 200k. Orchestrator sessions start at about 46k tokens and reached 70–118k by their fifth turn, so 120k left too little room to work. The 120k/80k figures below are the original values; the mechanism is unchanged.
 
 ## Context
 
