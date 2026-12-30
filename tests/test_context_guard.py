@@ -56,7 +56,8 @@ def test_output_shape_and_handoff_instruction(guard, event):
     out = guard(call(305_000), hook_event_name=event)
     assert out["systemMessage"] == "Context 305k/300k"
     assert out["hookSpecificOutput"]["hookEventName"] == event
-    assert "/handoff" in out["hookSpecificOutput"]["additionalContext"]
+    text = out["hookSpecificOutput"]["additionalContext"]
+    assert "skills/handoff/SKILL.md" in text and "claude --bg" in text
 
 
 def test_parallel_hooks_warn_once(guard):
