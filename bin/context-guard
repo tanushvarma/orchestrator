@@ -80,7 +80,8 @@ def main():
         text = (
             f"Context is {used} tokens, over the {budget} budget. Start and dispatch no new work. "
             "Finish the current request if only a few steps remain, otherwise park it and say where it stands. "
-            "Then tell the user to type /handoff."
+            "Then read ~/.claude/skills/handoff/SKILL.md and follow it yourself: write the handoff and start one "
+            "successor session with claude --bg. If you already did, only repeat its id."
         )
     print(json.dumps({
         "systemMessage": f"Context {used}/{budget}",
