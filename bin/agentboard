@@ -1006,7 +1006,7 @@ def render_limits(views: list, now: float):
     return Group(*lines)
 
 
-def render(snap: Snapshot, budget=120_000, now=None, limits=None):
+def render(snap: Snapshot, budget=300_000, now=None, limits=None):
     from rich.console import Group
     from rich.table import Table
     from rich.text import Text
@@ -1059,7 +1059,7 @@ def render(snap: Snapshot, budget=120_000, now=None, limits=None):
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="agentboard")
     ap.add_argument("--hours", type=float, default=5.0)
-    ap.add_argument("--budget", type=int, default=120_000)
+    ap.add_argument("--budget", type=int, default=300_000)
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--no-limits", action="store_true", help="hide the plan-limits panel")

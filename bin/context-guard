@@ -11,8 +11,8 @@ import os
 import sys
 import tempfile
 
-WARN = 80_000
-STOP = 120_000
+WARN = 200_000
+STOP = 300_000
 STEP = 20_000
 USAGE_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
