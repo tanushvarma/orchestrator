@@ -158,13 +158,27 @@ def test_gemini_web_parse():
 @pytest.mark.parametrize("line,now,want", [
     ("Resets at 1:05 AM", (2027, 1, 1, 22, 0), (2027, 1, 2, 1, 5)),           # past midnight
     ("Resets Jan 2 at 9:00 AM", (2026, 12, 30, 9, 0), (2027, 1, 2, 9, 0)),    # past new year
+    ("Resets at 7:12 AM", (2027, 1, 1, 7, 12, 5), (2027, 1, 1, 7, 12)),       # only just reset
+    ("Resets Jan 5 at 10:12 AM", (2027, 1, 5, 10, 12, 5), (2027, 1, 5, 10, 12)),
 ])
-def test_gemini_web_reset_rolls_forward(line, now, want):
+def test_gemini_web_reset_picks_the_right_day(line, now, want):
     assert ab.gemini_reset(line, local(*now)) == local(*want)
 
 
 def test_gemini_web_reset_unknown_wording():
     assert ab.gemini_reset("Resets soon", NOW) is None
+
+
+def test_gemini_web_window_without_readable_reset_is_dropped():
+    ts = local(2027, 1, 1, 2, 48)
+    r = ab.parse_gemini_usage(GEMINI.replace("Resets at 7:12\u202fAM", "Resets tomorrow"), ts)
+    assert r.five is None and r.week.used == 5
+    assert ab.parse_gemini_usage("Current usage\n1% used", ts) is None
+
+
+def test_gemini_web_renamed_heading_does_not_leak_into_5h():
+    r = ab.parse_gemini_usage(GEMINI.replace("Weekly limit", "Weekly limits"), local(2027, 1, 1, 2, 48))
+    assert (r.five.used, r.five.resets) == (1, local(2027, 1, 1, 7, 12)) and r.week is None
 
 
 def test_gemini_web_reads_file_and_dates_it_by_mtime(tmp_path):
@@ -177,6 +191,9 @@ def test_gemini_web_reads_file_and_dates_it_by_mtime(tmp_path):
     assert lim.fetch()[0].week.used == 5 and lim.data_ts() == NOW
     p.write_text("Sign in")
     with pytest.raises(ab.LimitUnavailable, match="not recognised"):
+        lim.fetch()
+    p.write_bytes(b"\xff")
+    with pytest.raises(ab.LimitUnavailable, match="UnicodeDecodeError"):
         lim.fetch()
 
 
