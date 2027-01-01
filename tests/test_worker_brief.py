@@ -5,6 +5,8 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 BIN = Path(__file__).resolve().parent.parent / "bin"
 
 
@@ -63,7 +65,9 @@ def test_relay_handoff_ends_with_always_on_rules(tmp_path, monkeypatch):
     _assert_ends_with_rules(path.read_text(encoding="utf-8"))
 
 
-def _run_resume(tmp_path, monkeypatch, task_extra: dict, force_fresh: bool = False) -> dict:
+def _run_resume(
+    tmp_path, monkeypatch, task_extra: dict, force_fresh: bool = False, cfg: dict | None = None, model: str | None = None
+) -> dict:
     worktree = tmp_path / "wt"
     worktree.mkdir()
     task = {
@@ -84,7 +88,7 @@ def _run_resume(tmp_path, monkeypatch, task_extra: dict, force_fresh: bool = Fal
         kwargs["task_rec"]["last_log"] = str(tmp_path / "log.json")
         return {"result": "done"}, 0
 
-    monkeypatch.setattr(orch, "load_config", lambda: {})
+    monkeypatch.setattr(orch, "load_config", lambda: cfg or {})
     monkeypatch.setattr(orch, "load_ledger", lambda: ledger)
     monkeypatch.setattr(orch, "run", lambda *a, **k: SimpleNamespace(stdout="", stderr="", returncode=0))
     monkeypatch.setattr(orch, "run_worker_with_context_guard", fake_guard)
@@ -94,7 +98,7 @@ def _run_resume(tmp_path, monkeypatch, task_extra: dict, force_fresh: bool = Fal
         force_fresh=force_fresh,
         max_relays=None,
         agent=None,
-        model=None,
+        model=model,
         allowed_tools=None,
     )
     orch.cmd_resume(args)
@@ -114,3 +118,16 @@ def test_resume_fresh_reset_prompt_ends_with_rules_and_clears_session(tmp_path, 
     assert "fresh 0%-context worker" in captured["initial_prompt"]
     assert "Fix the bug." in captured["initial_prompt"]
     _assert_ends_with_rules(captured["initial_prompt"])
+
+
+@pytest.mark.parametrize(
+    ("task_extra", "cli_model", "expected"),
+    [
+        ({"model": "claude-opus-5-5"}, None, "opus"),
+        ({"model": "claude-sonnet-5-5", "requested_model": "sonnet"}, None, "sonnet"),
+        ({"model": "claude-sonnet-5-5", "requested_model": "sonnet"}, "haiku", "haiku"),
+    ],
+)
+def test_resume_model_is_never_the_resolved_version(tmp_path, monkeypatch, task_extra, cli_model, expected):
+    captured = _run_resume(tmp_path, monkeypatch, task_extra, cfg={"default_worker_model": "opus"}, model=cli_model)
+    assert captured["model"] == expected
