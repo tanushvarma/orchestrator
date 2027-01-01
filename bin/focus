@@ -521,6 +521,28 @@ def _popen(cmd):
                      stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def _agentboard():
+    """The agentboard script next to this one, loaded as a module."""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentboard")
+    loader = SourceFileLoader("agentboard_mod", p)
+    spec = importlib.util.spec_from_file_location("agentboard_mod", p, loader=loader)
+    ab = importlib.util.module_from_spec(spec)
+    sys.modules["agentboard_mod"] = ab            # dataclasses needs the module registered
+    loader.exec_module(ab)
+    return ab
+
+
+def orch_ledger(ab=None) -> tuple[str, str | None]:
+    """(orch's ledger file, why it cannot be used). Token counts work without one, so this never raises."""
+    ab = ab or _agentboard()
+    try:
+        return ab.ledger_file(), None
+    except ab.orch_paths.PathError as exc:
+        return "", f"focus: {exc}"
+
+
 class SysAdapter:
     """tmux, spotify_player, osascript, git, agentboard, notes dir. Every call is best-effort."""
 
@@ -599,21 +621,16 @@ class SysAdapter:
         return len(hashes)
 
     def tokens(self, start, end):
-        import importlib.util
-        from importlib.machinery import SourceFileLoader
-        p = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agentboard")
-        loader = SourceFileLoader("agentboard_mod", p)
-        spec = importlib.util.spec_from_file_location("agentboard_mod", p, loader=loader)
-        ab = importlib.util.module_from_spec(spec)
-        sys.modules["agentboard_mod"] = ab        # dataclasses needs the module registered
-        loader.exec_module(ab)
+        ab = _agentboard()
+        ledger, problem = orch_ledger(ab)
+        if problem:
+            print(problem, file=sys.stderr)
         home, env = os.path.expanduser("~"), os.environ.get
         prices = ab.Prices()
         prices.load_cache()
         board = ab.Board(env("AGENTBOARD_CLAUDE_ROOT", f"{home}/.claude/projects"),
                          env("AGENTBOARD_CODEX_ROOT", f"{home}/.codex/sessions"),
-                         env("AGENTBOARD_LEDGER", f"{home}/Workspace/orchestrator/state/ledger.json"),
-                         prices, hours=max((end - start) / 3600, 0.01), home=home,
+                         ledger, prices, hours=max((end - start) / 3600, 0.01), home=home,
                          agy_root=env("AGENTBOARD_AGY_ROOT", f"{home}/.gemini/antigravity-cli"))
         snap = board.refresh(now=end)
         return snap.total_tokens, snap.total_cost   # agy has tokens but no $ (agentboard rule)
@@ -869,7 +886,9 @@ def main(argv=None) -> int:
     elif cmd == "bonsai":
         cmd_bonsai(f, "--once" in rest)
     elif cmd == "recap":
-        _loop(lambda: render_recap(f.snapshot(), f.cfg, f.clock()), "--once" in rest)
+        problem = orch_ledger()[1]
+        note = f"\n{problem}" if problem else ""
+        _loop(lambda: render_recap(f.snapshot(), f.cfg, f.clock()) + note, "--once" in rest)
     elif cmd == "tokens-refresh":
         f.refresh_tokens()
     else:

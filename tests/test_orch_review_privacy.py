@@ -239,11 +239,11 @@ def test_permission_revoked_between_codex_and_cursor_keeps_the_finished_review(t
     real_check = orch._external_review_refusal
     checks = []
 
-    def check(task, wt):
+    def check(*args):
         checks.append(1)
         if len(checks) == 4:  # start, agy, then whichever of codex and cursor starts first
             _revoke(env)
-        return real_check(task, wt)
+        return real_check(*args)
 
     monkeypatch.setattr(orch, "_external_review_refusal", check)
     with pytest.raises(SystemExit) as exc:
@@ -334,3 +334,50 @@ def test_rubric_symlinked_from_outside_the_hub_is_refused(tmp_path, monkeypatch)
 def test_rubric_ships_with_the_repo():
     assert orch.REVIEW_RUBRIC_FILE == ROOT / "rules" / "review.md"
     assert "read-only code reviewer" in orch._load_review_rubric()
+
+
+@pytest.mark.parametrize("change", ["second list", "moved", "unreadable", "link points elsewhere"])
+def test_repo_list_location_is_checked_again_before_each_reviewer(tmp_path, monkeypatch, capsys, change):
+    env = Env(tmp_path, monkeypatch)
+    monkeypatch.delenv("ORCH_CONFIG_DIR")
+    monkeypatch.setattr(orch.orch_paths, "CHECKOUT", tmp_path)  # so repos_file is the old place
+    new = Path(os.environ["HOME"]) / ".config" / "orchestrator" / "repos.json"
+    new.parent.mkdir(parents=True)
+    other = tmp_path / "other.json"
+    shutil.copy2(env.repos_file, other)
+    if change == "link points elsewhere":
+        env.repos_file.rename(tmp_path / "first.json")
+        env.repos_file.symlink_to(tmp_path / "first.json")
+
+    def during():
+        if change == "second list":
+            shutil.copy2(other, new)
+        elif change == "moved":
+            env.repos_file.rename(new)
+        elif change == "unreadable":
+            env.repos_file.chmod(0)
+        else:
+            env.repos_file.unlink()
+            env.repos_file.symlink_to(other)
+
+    if change == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root can read everything")
+    env.during_agy = during
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args("codex"))
+    assert env.calls == ["agy"] and "Refusing external review" in exc.value.code
+
+
+def test_finished_review_is_shown_when_the_ledger_vanished(tmp_path, monkeypatch, capsys):
+    env = Env(tmp_path, monkeypatch)
+    finished = orch._run_codex_review
+
+    def codex(*args):
+        env.ledger_file.unlink()
+        return finished(*args)
+
+    monkeypatch.setattr(orch, "_run_codex_review", codex)
+    orch.cmd_review(_args("codex"))
+    out = capsys.readouterr()
+    assert "APPROVE codex says fine" in out.out and "review not recorded" in out.err
+    assert not env.ledger_file.exists()

@@ -20,9 +20,18 @@ from pathlib import Path
 from typing import Callable
 
 HUB_DIR = Path(__file__).resolve().parent.parent
-REPOS_FILE = HUB_DIR / "repos.json"
+sys.path.insert(0, str(HUB_DIR / "lib"))
+import orch_paths  # noqa: E402
+
+PATH_ERROR: str | None = None  # main() refuses to run any command while this is set
+try:
+    CONFIG_DIR, STATE_DIR = orch_paths.config_dir(), orch_paths.state_dir()
+except orch_paths.PathError as exc:
+    CONFIG_DIR = STATE_DIR = orch_paths.UNRESOLVED
+    PATH_ERROR = str(exc)
+
+REPOS_FILE = CONFIG_DIR / "repos.json"
 REVIEW_RUBRIC_FILE = HUB_DIR / "rules" / "review.md"
-STATE_DIR = HUB_DIR / "state"
 LOGS_DIR = STATE_DIR / "logs"
 HANDOFFS_DIR = STATE_DIR / "handoffs"
 LEDGER_FILE = STATE_DIR / "ledger.json"
@@ -43,20 +52,43 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+class LedgerGone(Exception):
+    """The ledger this process was using is no longer there, so nothing may be written in its place."""
+
+
+# Ledgers this process has found, read or written. A missing one is a first start only if it is not in here.
+_known_ledgers: set[Path] = {LEDGER_FILE} if os.path.lexists(LEDGER_FILE) else set()
+
+
 def load_config() -> dict:
     if not REPOS_FILE.exists():
-        sys.exit(f"Missing {REPOS_FILE}: copy repos.example.json to repos.json and edit it")
-    return json.loads(REPOS_FILE.read_text())
+        sys.exit(orch_paths.missing_repos_message(REPOS_FILE))
+    cfg = json.loads(REPOS_FILE.read_text())
+    orch_paths.expand_repo_paths(cfg)
+    return cfg
+
+
+def _read_ledger() -> str | None:
+    """The ledger's text, or None if none was ever there. LEDGER_FILE is a real path, so a link is a later change."""
+    if not LEDGER_FILE.is_symlink():
+        try:
+            text = LEDGER_FILE.read_text()
+        except FileNotFoundError:
+            if LEDGER_FILE not in _known_ledgers:
+                return None
+        else:
+            _known_ledgers.add(LEDGER_FILE)
+            return text
+    raise LedgerGone(f"the ledger {LEDGER_FILE} was moved, deleted or replaced by a link during this run")
 
 
 def load_ledger() -> dict:
-    if not LEDGER_FILE.exists():
-        return {"tasks": {}}
-    return json.loads(LEDGER_FILE.read_text())
+    text = _read_ledger()
+    return {"tasks": {}} if text is None else json.loads(text)
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(path.parent)
     tmp_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -83,12 +115,13 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 def save_ledger(ledger: dict) -> None:
     _atomic_write_json(LEDGER_FILE, ledger)
+    _known_ledgers.add(LEDGER_FILE)
 
 
 @contextlib.contextmanager
 def _ledger_lock():
     """Exclusive advisory lock around a ledger read-modify-write."""
-    LEDGER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LEDGER_LOCK_FILE.parent)
     with LEDGER_LOCK_FILE.open("a") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
@@ -104,8 +137,9 @@ def mutate_ledger(mutate: Callable[[dict], object]) -> object:
     """Reload the whole ledger under the lock, apply `mutate` in place, save if it changed.
 
     The only way to write the ledger: never save a snapshot loaded outside the lock,
-    and never run a subprocess inside `mutate`.
+    and never run a subprocess inside `mutate`. Raises LedgerGone if the ledger has vanished.
     """
+    _read_ledger()  # also before the lock, which would bring back a folder that was moved away
     with _ledger_lock():
         ledger = load_ledger()
         ledger.setdefault("tasks", {})
@@ -114,6 +148,10 @@ def mutate_ledger(mutate: Callable[[dict], object]) -> object:
         if ledger != before:
             save_ledger(ledger)
         return result
+
+
+# What a ledger write can fail with. Used where finished work must still be shown.
+LEDGER_ERRORS = (LedgerGone, OSError, ValueError)
 
 
 def _same_claim(a: dict, b: dict) -> bool:
@@ -232,8 +270,9 @@ def record_observed_model_windows(payload: dict) -> dict[str, int]:
             if existing.get(k) != v:
                 existing[k] = v
                 changed = True
-        if changed:
-            save_model_windows(existing)
+        if changed and MODEL_WINDOWS_FILE.parent.is_dir():
+            with contextlib.suppress(OSError):  # only a cache: never lose a worker's result over it
+                save_model_windows(existing)
     return observed
 
 
@@ -403,7 +442,7 @@ def parse_claude_json(stdout: str) -> dict:
 def _ensure_worker_tmux_window(task_id: str, live_log: Path) -> None:
     """Ensure the worker's live log file exists for `orch hud` to tail (no per-worker tmux windows)."""
     try:
-        live_log.parent.mkdir(parents=True, exist_ok=True)
+        orch_paths.make_private_dir(live_log.parent)
         live_log.touch(exist_ok=True)
     except OSError:
         return
@@ -485,7 +524,7 @@ def run_claude_worker(
     allowed_tools: str | None = None,
     on_live_update: Callable[[dict], None] | None = None,
 ) -> dict:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LOGS_DIR)
     claude_bin = os.environ.get("ORCH_CLAUDE_BIN") or "claude"
     worker_tools = os.environ.get("ORCH_WORKER_TOOLS") or "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch"
     cmd = [
@@ -722,7 +761,7 @@ def write_relay_handoff(
     brief: str,
     feedback: str | None = None,
 ) -> Path:
-    HANDOFFS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(HANDOFFS_DIR)
     handoff_path = HANDOFFS_DIR / f"{task_id}-relay-{relay_index}.md"
 
     pct = (tokens / ctx_window * 100.0) if ctx_window else 0.0
@@ -827,6 +866,16 @@ def run_worker_with_context_guard(
     if task_rec["status"] != "running":
         sys.exit(f"Task '{task_id}' became {task_rec['status']} since it was loaded; not starting the worker.")
 
+    unsaved: list[str] = []  # why the worker's results are not in the ledger
+
+    def _save(fields: dict) -> None:
+        """Record the worker's progress. A failure must not stop the worker or hide what it did."""
+        try:
+            write_own_fields(task_rec, fields)
+        except LEDGER_ERRORS as exc:
+            unsaved[:] = [_one_line(exc)]
+            task_rec.update(fields)
+
     def _on_live_update(update: dict) -> None:
         live_fields: dict = {"status": "running"}
         if update.get("model"):
@@ -837,13 +886,10 @@ def run_worker_with_context_guard(
         live_fields["last_context_pct"] = float(update.get("last_context_pct", 0.0))
         live_fields["relays"] = total_relays
         live_fields["updated_at"] = now_iso()
-        write_own_fields(task_rec, live_fields)
+        _save(live_fields)
 
     while True:
-        write_own_fields(
-            task_rec,
-            {"turns": current_turn, "status": "running", "relays": total_relays, "updated_at": now_iso()},
-        )
+        _save({"turns": current_turn, "status": "running", "relays": total_relays, "updated_at": now_iso()})
 
         payload = run_claude_worker(
             worktree=worktree,
@@ -860,6 +906,7 @@ def run_worker_with_context_guard(
             allowed_tools=allowed_tools,
             on_live_update=_on_live_update,
         )
+        payload["_unsaved"] = unsaved
 
         tokens = int(payload.get("_live_context_tokens") or 0) or extract_context_tokens(payload)
         ctx_window = int(
@@ -884,29 +931,31 @@ def run_worker_with_context_guard(
 
         if payload.get("_stopped_by_ctx_guard"):
             handoff_index = total_relays + 1
-            handoff_path = write_relay_handoff(
-                task_id=task_id,
-                repo=repo,
-                branch=branch,
-                base_branch=base_branch,
-                worktree=worktree,
-                relay_index=handoff_index,
-                tokens=tokens,
-                ctx_window=ctx_window,
-                context_budget_tokens=context_budget_tokens,
-                brief=brief,
-                feedback=feedback,
-            )
-            run_fields["last_handoff"] = str(handoff_path)
+            try:
+                handoff_path = write_relay_handoff(
+                    task_id=task_id,
+                    repo=repo,
+                    branch=branch,
+                    base_branch=base_branch,
+                    worktree=worktree,
+                    relay_index=handoff_index,
+                    tokens=tokens,
+                    ctx_window=ctx_window,
+                    context_budget_tokens=context_budget_tokens,
+                    brief=brief,
+                    feedback=feedback,
+                )
+                run_fields["last_handoff"] = str(handoff_path)
+            except OSError as exc:
+                unsaved.append(f"no handoff note: {_one_line(exc)}")
             live_log = LOGS_DIR / f"{task_id}.live.log"
 
-            if relays_this_call < max_relays:
+            if relays_this_call < max_relays and not unsaved:  # never start another worker nobody can track
                 relays_this_call += 1
                 total_relays += 1
                 current_turn += 1
 
-                write_own_fields(
-                    task_rec,
+                _save(
                     {
                         **run_fields,
                         "relays": total_relays,
@@ -917,7 +966,7 @@ def run_worker_with_context_guard(
                         "needs_reset": False,
                         "status": "running",
                         "updated_at": now_iso(),
-                    },
+                    }
                 )
 
                 try:
@@ -945,8 +994,7 @@ def run_worker_with_context_guard(
             except OSError:
                 pass
 
-            write_own_fields(
-                task_rec,
+            _save(
                 {
                     **run_fields,
                     "relays": total_relays,
@@ -954,14 +1002,13 @@ def run_worker_with_context_guard(
                     "status": "paused_ctx",
                     "needs_reset": True,
                     "updated_at": now_iso(),
-                },
+                }
             )
             return payload, relays_this_call
 
         is_err = bool(payload.get("is_error")) or payload.get("_returncode", 0) != 0
         needs_reset = context_over_budget(tokens, context_budget_tokens)
-        write_own_fields(
-            task_rec,
+        _save(
             {
                 **run_fields,
                 "relays": total_relays,
@@ -969,9 +1016,26 @@ def run_worker_with_context_guard(
                 "status": "error" if is_err else "in_review",
                 "needs_reset": needs_reset,
                 "updated_at": now_iso(),
-            },
+            }
         )
         return payload, relays_this_call
+
+
+def _exit_if_unsaved(task: dict, payload: dict) -> None:
+    """Called after the worker's summary is printed, so its work can still be found by hand."""
+    if payload.get("_unsaved"):
+        sys.exit(
+            f"orch: the result of {task['task_id']} above was not recorded: {'; '.join(payload['_unsaved'])}. "
+            f"Status {task['status']}, branch {task['branch']}, session {task.get('session_id')}"
+        )
+
+
+def _record_outcome(task: dict, fields: dict, *, revive: bool = False) -> None:
+    """Record something that has already happened outside orch; a failure is reported, not fatal."""
+    try:
+        write_own_fields(task, fields, revive=revive)
+    except LEDGER_ERRORS as exc:
+        print(f"WARN {task['task_id']} is {fields['status']}, but this was not recorded: {_one_line(exc)}", file=sys.stderr)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -1139,6 +1203,7 @@ def cmd_spawn(args: argparse.Namespace) -> None:
     print(f"Log: {task_rec['last_log']}")
     print("\n--- Worker Summary ---")
     print(payload.get("result", "(no result text)"))
+    _exit_if_unsaved(task_rec, payload)
 
 
 def cmd_resume(args: argparse.Namespace) -> None:
@@ -1222,6 +1287,7 @@ def cmd_resume(args: argparse.Namespace) -> None:
     print(f"Log: {task['last_log']}")
     print("\n--- Worker Summary ---")
     print(payload.get("result", "(no result text)"))
+    _exit_if_unsaved(task, payload)
 
 
 def cmd_diff(args: argparse.Namespace) -> None:
@@ -1312,42 +1378,53 @@ def _is_listed_worktree(repo_path: Path, wt: Path) -> bool:
     return any(_same_dir(wt, Path(line[len(prefix):])) for line in listing.split("\n") if line.startswith(prefix))
 
 
-def _external_review_refusal(task: dict, wt: Path) -> str | None:
+def _external_review_refusal(task: dict, wt: Path, first_list: str) -> str | None:
     """Why this task's repo may not be sent to an external reviewer, or None if it may.
 
-    Anything unknown or unreadable is a refusal, and nothing overrides one.
+    Anything unknown or unreadable is a refusal, and nothing overrides one. So is a repo list that is
+    not `first_list`, the real path of the one this review started with.
     """
     try:
+        repos_file = orch_paths.config_dir() / "repos.json"
+    except orch_paths.PathError as exc:
+        return str(exc)
+    if os.path.realpath(repos_file) != first_list:
+        return f"the repo list is now {repos_file}, not {first_list} as at the start"
+    try:
         cfg = json.loads(
-            REPOS_FILE.read_text(encoding="utf-8"),
+            repos_file.read_text(encoding="utf-8"),
             object_pairs_hook=_unique_keys,
             parse_constant=_reject_constant,
         )
     except OSError as exc:
-        return f"cannot read {REPOS_FILE} ({exc.strerror or type(exc).__name__})"
+        return f"cannot read {repos_file} ({exc.strerror or type(exc).__name__})"
     except (ValueError, RecursionError) as exc:  # ValueError covers bad JSON and bad UTF-8
-        return f"{REPOS_FILE} is not valid JSON ({exc})"
+        return f"{repos_file} is not valid JSON ({exc})"
     repos = cfg.get("repos") if isinstance(cfg, dict) else None
     if not isinstance(repos, dict):
-        return f'{REPOS_FILE} has no valid "repos" object'
+        return f'{repos_file} has no valid "repos" object'
 
     # One bad entry makes the whole list untrustworthy: it may be a second alias of this repo.
     for name, entry in repos.items():
         path = entry.get("path") if isinstance(entry, dict) else None
         if not isinstance(path, str) or not path.strip():
-            return f"alias '{name}' has no valid entry with a path in {REPOS_FILE}"
+            return f"alias '{name}' has no valid entry with a path in {repos_file}"
         # A missing key still counts as yes for now; a later PR requires an explicit yes or no.
         if not isinstance(entry.get("external_agents", True), bool):
             return f"external_agents must be true or false for alias '{name}', not {json.dumps(entry['external_agents'])}"
 
     alias = task.get("repo")
     if not isinstance(alias, str) or alias not in repos:
-        return f"the alias is not registered in {REPOS_FILE}"
+        return f"the alias is not registered in {repos_file}"
     if repos[alias].get("external_agents", True) is False:
         return "external_agents is false"
 
+    try:
+        orch_paths.expand_repo_paths(cfg)
+    except orch_paths.PathError as exc:
+        return str(exc)
     # The alias may have been reassigned since the task was spawned: check the worktree itself.
-    repo_path = Path(os.path.expanduser(repos[alias]["path"]))
+    repo_path = Path(repos[alias]["path"])
     if not _is_git_root(repo_path):
         return "the path registered under this alias is not the root of a git repo"
     wt_common = _git_common_dir(wt)
@@ -1359,7 +1436,7 @@ def _external_review_refusal(task: dict, wt: Path) -> str | None:
     # The same repo may be registered twice; a "no" under any alias wins.
     for other, entry in repos.items():
         if entry.get("external_agents", True) is False and _same_dir(
-            wt_common, _git_common_dir(Path(os.path.expanduser(entry["path"])))
+            wt_common, _git_common_dir(Path(entry["path"]))
         ):
             return f"the same repo is not open to external agents under alias '{other}'"
     return None
@@ -1378,6 +1455,7 @@ class _ReviewGate:
     def __init__(self, task: dict, wt: Path) -> None:
         self._task = task
         self._wt = wt
+        self._repos_file = os.path.realpath(REPOS_FILE)
         self._lock = threading.Lock()  # codex and cursor start from separate threads
         self._started: list[str] = []
         self.refusal: str | None = None
@@ -1386,7 +1464,7 @@ class _ReviewGate:
         """Raise ReviewRefused, or record `reviewer` as started."""
         with self._lock:
             if self.refusal is None:
-                self.refusal = _external_review_refusal(self._task, self._wt)
+                self.refusal = _external_review_refusal(self._task, self._wt, self._repos_file)
             if self.refusal is not None:
                 raise ReviewRefused(self.refusal)
             if reviewer:
@@ -1405,7 +1483,7 @@ def _stream_review_process(
     reviewer: str,
     stdin_text: str | None = None,
 ) -> tuple[int, str]:
-    live_log.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(live_log.parent)
     lines: list[str] = []
     rc = -1
 
@@ -1711,7 +1789,7 @@ def _agy_first_check_step(
                 file=sys.stderr,
             )
             return
-        agy_log.parent.mkdir(parents=True, exist_ok=True)
+        orch_paths.make_private_dir(agy_log.parent)
         agy_log.write_text(agy_text + "\n", encoding="utf-8")
 
         # The review is saved from here on: a ledger failure is reported, never silently orphaned.
@@ -1817,7 +1895,7 @@ def cmd_review(args: argparse.Namespace) -> None:
         "correctness, edge cases, architecture, and attribution hygiene. Do not attempt any edits or mutating commands.\n"
     )
 
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LOGS_DIR)
     reserved = reserve_review_num(args.task_id)
     if reserved is None:
         sys.exit(f"Unknown task_id: {args.task_id} (removed from the ledger during review)")
@@ -1883,9 +1961,13 @@ def cmd_review(args: argparse.Namespace) -> None:
                 t["last_review_log"] = saved_logs.get("codex") or next(iter(saved_logs.values()))
             t["updated_at"] = now_iso()
 
-        found, _ = mutate_task(args.task_id, _record)
-        if not found:
-            print(f"WARN review not recorded: task {args.task_id} no longer in ledger", file=sys.stderr)
+        try:
+            found, _ = mutate_task(args.task_id, _record)
+            problem = None if found else f"task {args.task_id} no longer in ledger"
+        except LEDGER_ERRORS as exc:
+            problem = _one_line(exc)
+        if problem:
+            print(f"WARN review not recorded: {problem}", file=sys.stderr)
 
     if reviewer == "both":
         for name, label in (("codex", "CODEX REVIEW"), ("cursor", "CURSOR REVIEW")):
@@ -1940,7 +2022,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     # fields are written, into the current record.
     if args.open:
         # Never demotes a merged or cleaned task; pr_url is still recorded.
-        write_own_fields(task, {"pr_url": pr_url, "status": "pr_open", "updated_at": now_iso()})
+        _record_outcome(task, {"pr_url": pr_url, "status": "pr_open", "updated_at": now_iso()})
         _close_worker_tmux_window(args.task_id)
         return
 
@@ -1960,7 +2042,7 @@ def cmd_merge(args: argparse.Namespace) -> None:
     merged_fields: dict = {"pr_url": pr_url, "status": "merged", "updated_at": now_iso()}
     if leftovers:
         merged_fields["cleanup_leftovers"] = leftovers
-    write_own_fields(task, merged_fields, revive=True)
+    _record_outcome(task, merged_fields, revive=True)
     if leftovers:
         print(f"Merged {pr_url} into {base}. Cleanup incomplete, remove manually or run `orch cleanup {args.task_id}`: " + ", ".join(leftovers))
     else:
@@ -1982,7 +2064,7 @@ def cmd_cleanup(args: argparse.Namespace) -> None:
     run(["git", "branch", "-D", branch], cwd=repo_path, check=False)
     _close_worker_tmux_window(args.task_id)
 
-    write_own_fields(task, {"status": "cleaned", "updated_at": now_iso()}, revive=True)
+    _record_outcome(task, {"status": "cleaned", "updated_at": now_iso()}, revive=True)
     print(f"Cleaned up {args.task_id} ({branch}).")
 
 
@@ -2151,7 +2233,17 @@ def main() -> None:
     s_hud.set_defaults(func=cmd_hud)
 
     args = p.parse_args()
-    args.func(args)
+    if PATH_ERROR:
+        sys.exit(f"orch: {PATH_ERROR}")
+    try:
+        args.func(args)
+    except (orch_paths.PathError, LedgerGone) as exc:
+        sys.exit(f"orch: {exc}")
+    except OSError as exc:
+        problem = orch_paths.folder_problem(exc, STATE_DIR)
+        if problem is None:
+            raise
+        sys.exit(f"orch: {problem}")
 
 
 if __name__ == "__main__":
