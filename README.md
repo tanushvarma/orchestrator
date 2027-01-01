@@ -55,8 +55,8 @@ You need the first four items under [Requirements](#requirements). Run `claude` 
 ```bash
 git clone https://github.com/tanushvarma/orchestrator.git
 cd orchestrator
-mkdir -p ~/.config/orchestrator
-cp repos.example.json ~/.config/orchestrator/repos.json   # the repos the orchestrator manages
+mkdir -p -m 700 ~/.config/orchestrator
+cp -n repos.example.json ~/.config/orchestrator/repos.json   # your repo list; -n keeps one you already have
 bin/orch --help
 ```
 
@@ -113,7 +113,9 @@ bin/orch cleanup demo-say-hello
 
 Both stay on your machine. The variables take a full path or one that starts with `~/`.
 
-**Older setups keep working.** If `repos.json` or `state/` is still in the repo folder, the tools use it there. If both places have their own `repos.json` or their own task list, every tool that needs it stops and names the two files. Keep one of them, or set the variable. The full rules are in [ADR 0018](docs/adr/0018-publish-the-complete-harness.md#amendment-2027-01-01-where-config-and-state-live).
+**Older setups keep working.** The tools also look in the repo folder, and go by two files: `repos.json` for config and `state/ledger.json` (the task list) for state. Whichever place has the file is used. An old `state/` folder without a ledger is used only if the new folder doesn't exist yet. If both places have their own copy, every tool that needs it stops and names the two files. Keep one, or set the variable.
+
+**Keep the checkout whole.** The tools share code in `lib/`, so a copied `bin/orch` won't run. To have one on your `PATH`, link to it: `ln -s "$PWD/bin/orch" ~/.local/bin/orch`. The full rules are in [ADR 0018](docs/adr/0018-publish-the-complete-harness.md#amendment-2027-01-01-where-config-and-state-live).
 
 ## Safety and cost
 

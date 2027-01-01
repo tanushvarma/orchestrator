@@ -43,13 +43,16 @@ Config and state are chosen separately, by the first rule that fits:
 
 1. **The variable is set and not empty:** use that folder and compare nothing. `~` is expanded; a relative path is an error.
 2. **The file is in one place:** use that place.
-3. **The file is in both places:** if it is the same file (through a symlink, say), use the new place. If not, refuse and name both, even when the contents match, because the first write would make them differ.
+3. **The file is in both places:** if one is a symlink to the other, use the new place. Hard links count as two files. If not, refuse and name both, even when the contents match, because the first write would make them differ.
 4. **The file is in neither place:** state uses the new folder if it exists, else the old one if it exists, else the new one. Config uses the new folder.
 
 Also:
 
+- **State is one real folder.** If `ledger.json` is a symlink, the folder of the real ledger is used for everything: the lock, logs, handoffs and `local/`. The real file must also be called `ledger.json`.
+- **A ledger that vanishes is not started again.** If a run has seen the ledger and it is then gone or replaced by a link, `orch` refuses to write. It still prints what the worker or reviewer did.
+- **The repo list is looked up again before each reviewer starts.** A different or unclear list stops the review.
 - **Broken is not missing.** An unreadable file or a broken link is an error. Skipping it could pick another ledger, or a repo list with other privacy settings.
-- **Worktrees:** in a linked git worktree, the old place is in the main checkout. Git variables such as `GIT_DIR` don't change that. A worktree whose main checkout can't be found needs the variables.
+- **Worktrees:** in a linked git worktree, the old place is in the main checkout. Git variables such as `GIT_DIR` don't change that. A worktree whose main checkout can't be found (damaged git data, or a bare repo) needs the variables.
 - **Code files** (the rubric, the dashboard, the shipped `local-models.json`) come from the tool's own checkout. A `local-models.json` in the new config folder, or in `ORCH_CONFIG_DIR`, replaces the shipped one.
 - **Looking creates nothing.** Folders are made on the first write, readable only by the user.
 - **A tool's own setting still wins for that tool:** `AGENTBOARD_LEDGER`, `AGENTBOARD_LOCAL_ROOT`, `LOCAL_LLM_REGISTRY`.
