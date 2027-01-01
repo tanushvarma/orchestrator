@@ -6,7 +6,7 @@
 
 ## Context
 
-The tmux setup moved to T3 Code earlier the same day (ADR 0007). Tanush then chose Herder (github.com/herder-sh/herder, v0.28.5): a per-machine daemon that hosts agent sessions on their own worktrees and branches, a hub, a macOS app and a phone app. Herder runs Claude Code, Codex, Cursor, Grok and OpenCode; it has no Antigravity or Gemini adapter.
+The tmux setup moved to T3 Code earlier the same day (ADR 0007). The owner then chose Herder (github.com/herder-sh/herder, v0.28.5): a per-machine daemon that hosts agent sessions on their own worktrees and branches, a hub, a macOS app and a phone app. Herder runs Claude Code, Codex, Cursor, Grok and OpenCode; it has no Antigravity or Gemini adapter.
 
 ## Decision
 

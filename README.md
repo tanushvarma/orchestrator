@@ -59,3 +59,16 @@ Decisions are recorded as ADRs in [`docs/adr/`](docs/adr/) (read-only reviewer h
 ```bash
 uv run --with pytest --with rich --with textual pytest -q tests
 ```
+
+### Checks
+
+CI runs two checks on every pull request and every push to `main`. To run both locally:
+
+```bash
+uv run --with pytest --with rich --with textual --with pytest-xdist pytest -q -n auto tests
+tools/leak-check --base origin/main
+```
+
+`tools/leak-check` looks for home paths, keys and AI attribution in tracked files (`git add` new ones first). `--base` also checks every commit since that ref, because a leak that a later commit removes is still public. It prints the place and the rule, never the text it found.
+
+`--terms FILE` also looks for your own private words, such as client or project names, one per line. Keep that list outside the repo; CI does not have it, so run this before you push.

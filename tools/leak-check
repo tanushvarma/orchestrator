@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""leak-check: stop private paths, keys and AI attribution from being published.
+
+    tools/leak-check [--base REF] [--terms FILE]
+
+Scans the working tree content of every tracked file. --base also scans each commit in REF..HEAD:
+its message, and the lines it added, so a leak that a later commit removes is still caught.
+--terms adds private words or phrases, one per line (blank lines and # comments ignored).
+
+Exit 0 clean, 1 findings, 2 usage or read error. CI logs are public, so the output names the rule
+and the place, never the matched text. Matching is per line; binary files are skipped.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+# Made-up names that docs and tests may use in a home path.
+ALLOWED_NAMES = {"u", "user", "you", "your-user", "runner", "example", "...", "<name>"}
+
+# A JSON-escaped newline ("\n") before a match is a boundary too, not the letter n.
+ESCAPED = r"(?<=\\[nrt])"
+START = rf"(?:(?<![A-Za-z0-9])|{ESCAPED})"
+
+HOME_PATH = re.compile(
+    rf"(?:/Users/|(?:(?<![\w.~-])|{ESCAPED})/home/|\b[A-Za-z]:\\+[Uu]sers\\+)(\.\.\.|<[^<>\s]*>|\w[\w.-]*)")
+
+KEYS = [(rule, re.compile(pattern)) for rule, pattern in (
+    ("private-key", r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----"),
+    ("github-token", START + r"(?:gh[pousr]_[\w.-]{36,}|github_pat_\w{50,})"),
+    ("anthropic-key", START + r"sk-ant-[\w-]{20,}"),
+    ("openai-key", START + r"sk-(?:(?:proj|svcacct|admin)-[\w-]{20,}|[A-Za-z0-9]{32,})"),
+    ("google-key", START + r"(?:AIza[\w-]{35}|AQ\.Ab[\w-]{30,}|GOCSPX-[\w-]{28})"),
+    ("aws-key", START + r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])"),
+    ("aws-key", r"(?i:aws_?secret_?access_?key)[\"']?\s*[=:]\s*[\"']?[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])"),
+    ("slack-token", START + r"(?:xox[a-z]-[A-Za-z0-9-]{10,}|xapp-\d-[A-Za-z0-9-]{10,})"),
+    ("slack-token", r"hooks\.slack\.com/services/T\w+/B\w+/\w+"),
+    ("huggingface-token", START + r"hf_[A-Za-z0-9]{30,}"),
+)]
+
+# Some tools share a name with people, so those need to stand alone or come before a product word:
+# "Claude" and "Claude Code" are tools, "Claude Dupont" is a person.
+AI_TOOL = (
+    r"(?:(?:github[\s-]+)?\b(?:chatgpt|gpt-?\d|openai|codex|copilot|anthropic|antigravity|aider|windsurf)\b"
+    r"|(?:google[\s-]+)?\b(?:claude|gemini|cursor|devin|grok)\b"
+    r"(?=\s*(?:$|[^\w\s-]|\d)|[\s-]*(?:code|ai|agent|assistant|bot|cli|opus|sonnet|haiku|fable|pro|flash)\b))")
+AI_NAME = re.compile(rf"\W*{AI_TOOL}", re.I)
+AI_ADDRESS = re.compile(
+    r"\b(?:no-?reply|cursoragent)@(?:[\w-]+\.)*(?:anthropic|openai|cursor|devin)\.(?:com|ai)\b"
+    r"|\+(?:copilot|[\w-]*(?:claude|copilot|codex|cursor|devin|gemini)[\w-]*\[bot\])@users\.noreply\.github\.com", re.I)
+CO_AUTHOR = re.compile(r"\s*co-authored-by\s*:\s*(.*)", re.I)
+GENERATED = re.compile(rf"\W*generated with\W+{AI_TOOL}", re.I)
+# In a file, only a line that is a complete trailer or footer counts, so text about them passes.
+WHOLE_TRAILER = re.compile(r"[^<>]*<[^<>\s]+@[^<>\s]+>\s*")
+WHOLE_FOOTER = re.compile(rf"{GENERATED.pattern}(?:[\s-]+(?:code|ai|agent|cli|opus|sonnet|haiku|\d[\d.]*))*"
+                          r"\W*(?:\(?https?://\S+)?\W*", re.I)
+
+
+class Failure(Exception):
+    """The check could not finish. The message is printed, so it must hold no private text."""
+
+
+def git(*args: str) -> bytes:
+    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+    try:
+        r = subprocess.run(["git", *args], capture_output=True, env=env)
+    except OSError:
+        raise Failure("could not run git") from None
+    if r.returncode != 0:
+        raise Failure(f"git {args[0]} failed")
+    return r.stdout
+
+
+def is_attribution(line: str, in_commit: bool) -> bool:
+    if m := CO_AUTHOR.match(line):
+        who = m[1]
+        return bool(AI_NAME.match(who) or AI_ADDRESS.search(who)) and (in_commit or bool(WHOLE_TRAILER.fullmatch(who)))
+    return bool(GENERATED.match(line) if in_commit else WHOLE_FOOTER.fullmatch(line))
+
+
+def matches(line: str, terms: re.Pattern | None) -> list[tuple[str, tuple[int, int]]]:
+    """(rule, span) for every home path, key and private term in the line."""
+    found = [("home-path", m.span()) for m in HOME_PATH.finditer(line)
+             if not {m[1], m[1].rstrip(".-")} & ALLOWED_NAMES]  # "/home/u." may end a sentence
+    found += [(rule, m.span()) for rule, pattern in KEYS for m in pattern.finditer(line)]
+    if terms:
+        found += [("private-term", m.span()) for m in terms.finditer(line)]
+    return found
+
+
+def rules_hit(line: str, terms: re.Pattern | None, in_commit: bool = False) -> list[str]:
+    hits = {rule for rule, _ in matches(line, terms)}
+    if is_attribution(line, in_commit):
+        hits.add("ai-attribution")
+    return sorted(hits)
+
+
+def split_lines(data: bytes) -> list[str]:
+    return data.decode("utf-8", "replace").split("\n")
+
+
+def is_binary(data: bytes) -> bool:
+    return b"\0" in data[:8000]  # git's own test
+
+
+def show_path(path: str, terms: re.Pattern | None) -> str:
+    """The path as one safe log line, with any leak in the name itself masked."""
+    chars = list(path)
+    for _, (a, b) in matches(path, terms):
+        chars[a:b] = "\0" * (b - a)
+    path = re.sub("\0+", "***", "".join(chars))
+    # Quoting keeps a newline or a leading "::" from forging lines or CI log commands.
+    return path if re.fullmatch(r"[\w./ @+,=~*-]+", path, re.ASCII) else json.dumps(path)
+
+
+def read_terms(file: str) -> re.Pattern:
+    try:
+        lines = Path(file).read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, ValueError):
+        raise Failure("could not read the terms file") from None
+    terms = [t.split() for t in lines if t.strip() and not t.lstrip().startswith("#")]
+    if not terms:
+        raise Failure("the terms file has no terms")
+    words = "|".join(r"\s+".join(map(re.escape, t)) for t in terms)
+    return re.compile(rf"(?:(?<![^\W_])|{ESCAPED})(?:{words})(?![^\W_])", re.I)
+
+
+def scan_path(path: str, terms: re.Pattern | None) -> list[str]:
+    """Findings in the file name itself, reported as line 0."""
+    return [f"{show_path(path, terms)}:0: {rule}" for rule in rules_hit(path, terms)]
+
+
+def scan_files(terms: re.Pattern | None) -> list[str]:
+    root = os.fsdecode(git("rev-parse", "--show-toplevel")).removesuffix("\n")
+    paths = {}  # a dict, because a file in a merge conflict is listed more than once
+    for entry in git("-C", root, "ls-files", "-s", "-z").split(b"\0")[:-1]:
+        info, _, raw = entry.partition(b"\t")
+        if not info.startswith(b"160000"):  # a submodule is another repo
+            paths[os.fsdecode(raw)] = None
+    found = []
+    for path in paths:
+        full = os.path.join(root, path)
+        try:
+            mode = os.lstat(full).st_mode
+            if stat.S_ISLNK(mode):
+                data = os.fsencode(os.readlink(full))
+            elif stat.S_ISREG(mode):
+                data = Path(full).read_bytes()
+            else:
+                raise OSError
+        except OSError:
+            raise Failure(f"could not read {show_path(path, terms)}") from None
+        found += scan_path(path, terms)
+        if not is_binary(data):
+            found += [f"{show_path(path, terms)}:{n}: {rule}"
+                      for n, line in enumerate(split_lines(data), 1) for rule in rules_hit(line, terms)]
+    return found
+
+
+def changed_blobs(commit: str):
+    """(path, new blob, parent blobs) per file. A merge lists only files that differ from every parent."""
+    fields = git("diff-tree", "--root", "-r", "-c", "--raw", "-z", "--no-abbrev", "--no-renames",
+                 "--no-commit-id", commit).split(b"\0")[:-1]
+    for info, raw in zip(fields[::2], fields[1::2], strict=True):
+        parents = len(info) - len(info.lstrip(b":"))
+        words = info.decode("ascii").lstrip(":").split()
+        modes, blobs = words[:parents + 1], words[parents + 1:2 * parents + 2]
+        if modes[-1] in ("000000", "160000"):  # deleted, or a submodule
+            continue
+        old = [b for mode, b in zip(modes, blobs[:-1]) if mode not in ("000000", "160000")]
+        yield os.fsdecode(raw), blobs[-1], old
+
+
+def scan_commits(base: str, terms: re.Pattern | None) -> list[str]:
+    try:
+        start = git("rev-parse", "--verify", "--quiet", "--end-of-options", base + "^{commit}").decode().strip()
+    except Failure:
+        raise Failure("--base is not a commit in this repo") from None
+    if git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise Failure("--base needs the full history, and this clone is shallow")
+    found = []
+    for commit in git("rev-list", "--reverse", f"{start}..HEAD").decode().split():
+        message = git("cat-file", "commit", commit).partition(b"\n\n")[2]
+        found += [f"commit {commit}: {rule}"
+                  for rule in sorted({r for line in split_lines(message) for r in rules_hit(line, terms, True)})]
+        for path, new, old in changed_blobs(commit):
+            if not old:
+                found += [f"commit {commit}: {f}" for f in scan_path(path, terms)]
+            data = git("cat-file", "blob", new)
+            if is_binary(data):
+                continue
+            # Comparing whole lines, not reading a diff: attributes and config can't hide anything.
+            before = {line for blob in old for line in split_lines(git("cat-file", "blob", blob))}
+            found += [f"commit {commit}: {show_path(path, terms)}:{n}: {rule}"
+                      for n, line in enumerate(split_lines(data), 1) if line not in before
+                      for rule in rules_hit(line, terms)]
+    return found
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="leak-check", allow_abbrev=False,
+                                 description="Find private paths, keys and AI attribution in tracked files.")
+    ap.add_argument("--base", metavar="REF", help="also scan every commit in REF..HEAD")
+    ap.add_argument("--terms", metavar="FILE", help="private words or phrases, one per line")
+    args = ap.parse_args()
+    try:
+        terms = read_terms(args.terms) if args.terms is not None else None
+        found = scan_files(terms)
+        if args.base is not None:
+            found += scan_commits(args.base, terms)
+    except Failure as e:
+        print(f"leak-check: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # a crash would exit 1 and could print private text
+        print(f"leak-check: internal error ({type(e).__name__})", file=sys.stderr)
+        return 2
+    for line in found:
+        print(line)
+    print(f"leak-check: {len(found)} finding(s)" if found else "leak-check: clean", file=sys.stderr)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
