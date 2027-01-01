@@ -6,6 +6,7 @@
 #   -d: folder to work on (default: the current one). Its git repo must have "external_agents": true in repos.json (ADR 0018).
 #       Outside any git repo: -d is refused; without -d the agent runs in a new empty folder and sees none of your files.
 #   -b: base for the diff that agy review/bughunt jobs get pasted in (default: origin's HEAD branch).
+#   -r: continue an earlier agy or cursor conversation; an architect follow-up needs no full brief.
 #   -t: time limit in seconds (default 1200); 0 means none.
 #   Saved in ~/.claude/ext-agents, or $EXT_AGENT_OUT.
 # exit: 0 answered | 2 usage error, or refused ("ext-agent: refused: ..." on stderr) | 3 out of quota (fall back)
@@ -172,7 +173,7 @@ if [[ -n $pfile ]]; then [[ -f $pfile && -r $pfile ]] || die 2 "cannot read the 
 prompt=${prompt:-${1:-}}
 [[ -n $prompt ]] || die 2 "a prompt or -f <file> is required"
 
-if [[ $prov == agy && $job == architect ]]; then  # every architect call carries the full brief
+if [[ $prov == agy && $job == architect && -z $conv ]]; then  # a new architect conversation needs the full brief
   missing=(); for s in $BRIEF_SECTIONS; do grep -qiF "## $s" <<<"$prompt" || missing+=("## $s"); done
   hint=""; [[ -f $BRIEF_TEMPLATE ]] && hint=". Template: $BRIEF_TEMPLATE"
   (( $#missing )) && die 2 "architect brief is missing: ${(j:, :)missing}$hint"

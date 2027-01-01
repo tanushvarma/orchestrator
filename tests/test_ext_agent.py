@@ -606,6 +606,22 @@ def test_two_calls_in_the_same_second_keep_their_own_files(world):
         assert f"PROMPT-{i}" in Path(answer.removesuffix(".md") + ".brief.md").read_text()
 
 
+def test_architect_follow_up_needs_no_full_brief(world):
+    """-r continues a conversation that already has the brief."""
+    res = world.ext("agy", "-r", "c-9", folder=world.wt, job="architect", prompt="What about option B?")
+    assert res.returncode == 0, res.stderr
+    args = world.calls[0]["args"]
+    assert args[args.index("--conversation") + 1] == "c-9" and "What about option B?" in prompt_of(world.calls[0])
+
+
+def test_cursor_review(world):
+    res = world.ext("cursor", folder=world.wt, job="review")
+    assert res.returncode == 0, res.stderr
+    assert "answer from cursor-agent" in Path(res.stdout.split("answer: ")[1].strip()).read_text()
+    assert world.called == ["cursor-agent"] and "Review only what the TASK names" in prompt_of(world.calls[0])
+    world.assert_clean()
+
+
 # ------------------------------------------------------------------ timeouts and signals
 def gone(pid):
     try:
