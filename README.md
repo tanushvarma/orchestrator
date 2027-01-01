@@ -170,13 +170,13 @@ Planned, not built yet. Progress is in [issue #18](../../issues/18).
 
 ## Lanes and tracks
 
-Bigger changes get more checks. These are the owner's working rules ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)). `orch` doesn't enforce them. The full text is in [`rules/`](rules/) and [`skills/`](skills/README.md); nothing installs or loads those files yet.
+Bigger changes get more checks. These are the owner's working rules ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)). `orch` doesn't enforce them. The full text is in [`rules/`](rules/) and [`skills/`](skills/README.md); nothing installs or loads them yet, except `rules/review.md`, which `orch review` uses.
 
 | Lane or track | When | Steps |
 | --- | --- | --- |
-| **Experiment lane** | `exp/*` branches or `experiments/` | No approvals or PR, until the code moves into shared code. |
-| **Small track** | 3 files or fewer | Plan → your OK → build → review |
-| **Medium track** | More than 3 files | Draft plan → grilling → Codex checks the plan → your OK → build → review |
+| **Experiment lane** | `exp/*` branches or `experiments/` | No approvals, and no PR while the work stays unmerged on its branch or in its folder. |
+| **Small track** | 3 files or fewer | Plan → your OK → build → review → your OK on the final diff |
+| **Medium track** | More than 3 files | Draft plan → grilling → Codex checks the plan → your OK → build → review → your OK on the final diff |
 | **Feature track** | Changes an interface, the data model or the architecture, or touches high-risk code | agy design → grilling and a decision record → agy checks the grilling and the plan while Codex checks the plan against the code → your OK → build → review → your OK on the final diff |
 
 - **Review** is one pass: agy (PRO), then Codex (extra-high effort). High-risk code also gets CodeRabbit at the end.

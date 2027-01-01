@@ -31,14 +31,14 @@ _Avoid_: runbook, process
 HOW the orchestrator carries out the Build Policy, step by step. It never restates the policy.
 
 ## Experiment Lane
-Work on an `exp/*` branch or under `experiments/`, with no grilling, gates or PR. Promoting its code into shared pipeline, split, metric, scoring or submission code goes through a track.
+Work on an `exp/*` branch or under `experiments/`, with no grilling or gates, and no PR while it stays there unmerged. Promoting its code into shared pipeline, split, metric, scoring or submission code goes through a track.
 _Avoid_: spike, prototype
 
 ## Small Track
-A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, then one review pass (agy PRO → Codex xhigh).
+A change of at most 3 files with no interface, data-model or architecture change and no Correctness-core logic: a short plan, the user's OK, the build, one review pass (agy PRO → Codex xhigh), then final diff approval (Gate 2).
 
 ## Medium Track
-A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a draft plan, grilling on it, a Codex plan check, the user's OK, the build, then one review pass (agy PRO → Codex xhigh).
+A change of more than 3 files with no interface, data-model or architecture change and no Correctness-core logic: a draft plan, grilling on it, a Codex plan check, the user's OK, the build, one review pass (agy PRO → Codex xhigh), then final diff approval (Gate 2).
 
 ## Feature Track
 A change to an interface, the data model or the architecture, or any change touching Correctness-core logic: one agy PRO design call, grilling with an ADR, an agy PRO grilling audit and plan critique (same conversation) alongside a Codex plan-vs-code check, plan approval (Gate 1), the build, one review pass (agy PRO → Codex xhigh), plus CodeRabbit last if Correctness-core, and final diff approval (Gate 2). When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
