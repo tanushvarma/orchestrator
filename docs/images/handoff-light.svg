@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 530" width="880" height="530" role="img" aria-labelledby="title desc">
+  <title id="title">A long task moves to a fresh worker</title>
+  <desc id="desc">A worker is stopped at 300k tokens. orch writes a handoff note with the brief, commits, a diff summary and the recent log. A fresh worker reads it and carries on in the same worktree and branch, with unfinished edits kept. After at most 3 fresh workers in a row, the task pauses for you.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 19px; fill: #12292f; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .h { font-size: 28px; font-weight: 700; }
+    .t { font-size: 23px; font-weight: 700; }
+    .soft { fill: #40585f; }
+    .mid { text-anchor: middle; }
+    .bg { fill: #f4f8f8; stroke: #c3d3d6; }
+    .card { fill: #ffffff; stroke: #4f6f78; stroke-width: 1.5; }
+    .work { fill: #dcf0ec; stroke: #0b6b63; stroke-width: 2; }
+    .rev { fill: #ece6f8; stroke: #5b3c9c; stroke-width: 2; }
+    .no { fill: #fbe5e2; stroke: #b3261e; stroke-width: 2; }
+    .you { fill: #ad4308; }
+    .on { fill: #ffffff; }
+    .dash { stroke-dasharray: 7 5; }
+    .open { fill: none; }
+    .ln { fill: none; stroke: #4f6f78; stroke-width: 2.5; }
+    .iw { fill: none; stroke: #0b6b63; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .ir { fill: none; stroke: #5b3c9c; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .io { fill: none; stroke: #ffffff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .in { fill: none; stroke: #b3261e; stroke-width: 4; stroke-linecap: round; }
+    .fw { fill: #0b6b63; }
+    .fwarn { fill: #d9a514; }
+    .fno { fill: #b3261e; }
+    .head { fill: #4f6f78; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="head" d="M0 0 10 5 0 10z"/></marker>
+  </defs>
+  <rect class="bg" x=".5" y=".5" width="879" height="529" rx="18"/>
+  <text class="h" x="28" y="48">A long task moves to a fresh worker</text>
+  <rect class="work dash open" x="24" y="72" width="832" height="306" rx="16"/>
+
+  <rect class="card" x="46" y="96" width="256" height="226" rx="14"/>
+  <text class="t" x="66" y="132">Worker</text>
+  <text class="soft" x="66" y="162">context fills up</text>
+  <rect class="fw" x="66" y="184" width="136" height="26"/><rect class="fwarn" x="202" y="184" width="68" height="26"/>
+  <path class="ln" d="M202 180v36M270 180v36"/>
+  <text class="mid" x="202" y="238">200k</text><text class="mid" x="270" y="238">300k</text>
+  <path class="fno" d="M75 264h14l9 9v14l-9 9H75l-9-9v-14z"/>
+  <text class="t" x="110" y="288">Stopped</text>
+
+  <path class="ln" marker-end="url(#a)" d="M304 208h55"/>
+  <path class="card" d="M362 96h126l34 34v192H362z"/><path class="ln" d="M488 96v34h34"/>
+  <text class="t" x="378" y="164">Handoff</text>
+  <text class="soft" x="378" y="200">the brief</text><text class="soft" x="378" y="230">commits</text>
+  <text class="soft" x="378" y="260">diff summary</text><text class="soft" x="378" y="290">recent log</text>
+
+  <path class="ln" marker-end="url(#a)" d="M524 208h55"/>
+  <rect class="work" x="582" y="96" width="252" height="226" rx="14"/>
+  <text class="t" x="602" y="132">Fresh worker</text>
+  <text class="soft" x="602" y="162">starts from the note</text>
+  <rect class="card" x="602" y="184" width="212" height="26"/><rect class="fw" x="602" y="184" width="14" height="26"/>
+  <path class="iw" d="M604 280l10 10 20-22"/>
+  <text class="t" x="648" y="288">Carries on</text>
+  <text class="mid" x="440" y="357">Same worktree, same branch. Unfinished edits are kept.</text>
+
+  <text x="28" y="420">At most 3 fresh workers in a row, then the task pauses for you.</text>
+  <rect class="card" x="28" y="444" width="118" height="54" rx="27"/><text class="mid" x="87" y="477">Worker</text>
+  <path class="ln" marker-end="url(#a)" d="M148 471h37"/>
+  <rect class="work" x="188" y="444" width="102" height="54" rx="27"/><text class="mid" x="239" y="477">Fresh 1</text>
+  <path class="ln" marker-end="url(#a)" d="M292 471h37"/>
+  <rect class="work" x="332" y="444" width="102" height="54" rx="27"/><text class="mid" x="383" y="477">Fresh 2</text>
+  <path class="ln" marker-end="url(#a)" d="M436 471h37"/>
+  <rect class="work" x="476" y="444" width="102" height="54" rx="27"/><text class="mid" x="527" y="477">Fresh 3</text>
+  <path class="ln" marker-end="url(#a)" d="M580 471h37"/>
+  <rect class="you" x="620" y="444" width="236" height="54" rx="27"/><text class="t on mid" x="738" y="479">Paused for you</text>
+</svg>

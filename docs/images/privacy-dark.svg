@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 480" width="880" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">orch review checks for permission first</title>
+  <desc id="desc">Two repos. One marked external_agents false is refused and nothing is sent to any reviewer. One marked external_agents true is checked at the start, again before agy, and again before Codex. If permission is withdrawn during a review, the next reviewer does not start.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 19px; fill: #e8f2f3; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .h { font-size: 28px; font-weight: 700; }
+    .t { font-size: 23px; font-weight: 700; }
+    .soft { fill: #b0c5ca; }
+    .mid { text-anchor: middle; }
+    .bg { fill: #101c21; stroke: #34505a; }
+    .card { fill: #182a31; stroke: #86a5ae; stroke-width: 1.5; }
+    .work { fill: #143a38; stroke: #5fd6c6; stroke-width: 2; }
+    .rev { fill: #2b2445; stroke: #c3adff; stroke-width: 2; }
+    .no { fill: #43201d; stroke: #ff9a8f; stroke-width: 2; }
+    .you { fill: #ffb45c; }
+    .on { fill: #2a1500; }
+    .dash { stroke-dasharray: 7 5; }
+    .open { fill: none; }
+    .ln { fill: none; stroke: #86a5ae; stroke-width: 2.5; }
+    .iw { fill: none; stroke: #5fd6c6; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .ir { fill: none; stroke: #c3adff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .io { fill: none; stroke: #2a1500; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .in { fill: none; stroke: #ff9a8f; stroke-width: 4; stroke-linecap: round; }
+    .fw { fill: #5fd6c6; }
+    .fwarn { fill: #e8c04a; }
+    .fno { fill: #ff9a8f; }
+    .head { fill: #86a5ae; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="head" d="M0 0 10 5 0 10z"/></marker>
+  </defs>
+  <rect class="bg" x=".5" y=".5" width="879" height="479" rx="18"/>
+  <text class="h" x="28" y="48"><tspan class="mono">orch review</tspan> checks for permission first</text>
+
+  <rect class="card" x="28" y="84" width="232" height="112" rx="14"/>
+  <text class="soft" x="48" y="118">Repo A</text>
+  <text class="mono" x="48" y="148">external_agents:</text><text class="t mono" x="48" y="178">false</text>
+  <path class="ln" marker-end="url(#a)" d="M262 140h49"/>
+  <circle class="no" cx="336" cy="140" r="22"/><path class="in" d="M328 132l16 16M344 132l-16 16"/>
+  <path class="ln" d="M360 140h48"/>
+  <rect class="no" x="410" y="84" width="442" height="112" rx="14"/>
+  <text class="t" x="438" y="134">Refused</text>
+  <text x="438" y="166">Nothing is sent to any reviewer.</text>
+
+  <path class="ln dash" d="M28 226h824"/>
+
+  <rect class="card" x="28" y="256" width="232" height="112" rx="14"/>
+  <text class="soft" x="48" y="290">Repo B</text>
+  <text class="mono" x="48" y="320">external_agents:</text><text class="t mono" x="48" y="350">true</text>
+  <path class="ln" marker-end="url(#a)" d="M262 312h49"/>
+  <circle class="work" cx="336" cy="312" r="22"/><path class="iw" d="M326 313l7 8 13-16"/>
+  <text class="mid" x="336" y="362">at the</text><text class="mid" x="336" y="386">start</text>
+  <path class="ln" marker-end="url(#a)" d="M360 312h37"/>
+  <circle class="work" cx="422" cy="312" r="22"/><path class="iw" d="M412 313l7 8 13-16"/>
+  <text class="mid" x="422" y="362">before</text><text class="mid" x="422" y="386">agy</text>
+  <path class="ln" marker-end="url(#a)" d="M446 312h37"/>
+  <rect class="rev" x="486" y="276" width="110" height="72" rx="12"/><text class="t mid" x="541" y="320">agy</text>
+  <path class="ln" marker-end="url(#a)" d="M598 312h37"/>
+  <circle class="work" cx="660" cy="312" r="22"/><path class="iw" d="M650 313l7 8 13-16"/>
+  <text class="mid" x="660" y="362">before</text><text class="mid" x="660" y="386">Codex</text>
+  <path class="ln" marker-end="url(#a)" d="M684 312h37"/>
+  <rect class="rev" x="724" y="276" width="128" height="72" rx="12"/><text class="t mid" x="788" y="320">Codex</text>
+
+  <text class="mid" x="440" y="444">Change it to false mid-review and the next reviewer does not start.</text>
+</svg>
