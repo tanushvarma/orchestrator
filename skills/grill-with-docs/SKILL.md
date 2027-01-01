@@ -10,7 +10,7 @@ Interview the user until you share an understanding of the plan. Track a **desig
 ## Before the first question
 **Medium track:** start from your own draft plan; no architect call.
 
-**Feature track:** start from the single agy architect call in `build-policy` §1: design options plus the full decision tree with recommendations. If that call already ran for this build, reuse its answer and do not send it again. Resume the same conversation (`ext-agent agy -j architect -r <id>`) for mid-grill trade-off consults on a real deadlock and for the end audit. If the agy architect is not installed or out of quota, send the same brief down the architect fallbacks in `external-agents`, which also has the call mechanics.
+**Feature track:** start from the single agy architect call in `build-policy` §1: design options plus the full decision tree with recommendations. If that call already ran for this build, reuse its answer and do not send it again. Resume the same conversation (`ext-agent agy -j architect -n <slug> -r <id> "<question>"`) for mid-grill trade-off consults on a real deadlock and for the end audit. If the agy architect is not installed or out of quota, send the same brief down the architect fallbacks in `external-agents`, which also has the call mechanics.
 
 ## One question per turn
 Ask exactly ONE question per turn through `AskUserQuestion`, even when the frontier holds several. Pick the most foundational open question first. Each question carries:

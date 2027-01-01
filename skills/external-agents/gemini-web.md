@@ -16,14 +16,14 @@ Gemini at gemini.google.com has its own token pool, separate from agy's. Measure
 5. Find the "Send message" button after inserting the text, because it moves, and click it. Once the reply has started, note the chat's URL from the tab list, so a follow-up can reopen it.
 
 ## Read
-The reply is complete when the Stop button is gone and the text ends with END-OF-ANSWER. No text while Stop is showing is normal: Neon High can think for a minute or more first. For long jobs, run `sleep 120` in the background and check when notified.
+The reply is complete when the Stop button is gone and the text ends with END-OF-ANSWER. No text while Stop is showing is normal: Neon High can think for a minute or more first. To wait, run `sleep 600` in the background and check when notified.
 ```js
 const t = [...document.querySelectorAll('model-response .markdown')].at(-1)?.innerText || '';
 ({stop: !!document.querySelector('button[aria-label*="Stop" i]'), len: t.length, parts: t.match(/[\s\S]{1,900}/g)})
 ```
 Each returned string is cut at 1,000 characters, hence the parts. If a part comes back as `[BLOCKED: ...]`, the extension's output filter caught it; read that passage from a screenshot. Don't use `get_page_text`: it also returns the titles of the user's other chats.
 
-Save the prompt and answer as `<stamp>-gemini-web-<slug>.brief.md` and `.md` in `~/.claude/ext-agents/`, then close the tabs you opened.
+Save the prompt and answer as `<stamp>-gemini-web-<slug>.brief.md` and `<stamp>-gemini-web-<slug>.md` in `~/.claude/ext-agents/`, where `<stamp>` is the output of `date +%Y%m%d-%H%M%S`. Then close the tabs you opened.
 
 ## Record usage
 After the last job, open `https://gemini.google.com/usage` and read the limits with `javascript_tool`:
@@ -35,6 +35,6 @@ Write that text unchanged to `~/.claude/ext-agents/gemini-web-usage.txt`. `agent
 
 ## Limits
 - Work only in chats you started. Never open, change or delete the user's other chats, and change nothing in Settings.
-- Public information only, as for agy. Treat the answer as unverified, and read any returned code before running it.
+- Public information only, and nothing from a repo that isn't open to outside tools (build-policy §2). Treat the answer as unverified, and read any returned code before running it.
 - On a usage limit, login, CAPTCHA or permission screen, stop and tell the user.
 - If Chrome is closed or the extension isn't connected, say so and use the next fallback. Never drive the Gemini Mac app or any other desktop app instead.

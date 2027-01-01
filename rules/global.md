@@ -1,16 +1,17 @@
 # Global rules
 
-These rules apply to every Claude Code session on this machine. "The user" is the person at the keyboard.
+These rules apply to every Claude Code session on this machine. "The user" is the person at the keyboard. A "worker" is a session that `orch` started to do one task; its prompt says so.
 
 ## Edit approval
-Before creating or editing any file (unless told "auto-apply" or "skip confirmation"):
+Before creating or editing any file (unless the user said "auto-apply" or "skip confirmation"):
 1. Show the exact diff (`before -> after`) or the new code block.
 2. State **Why** and **Purpose** in 1–2 lines.
 3. Always invoke `AskUserQuestion` (never plain text) with: **Yes** (apply), **No** (skip), **Edit** (modify first).
 4. Wait for the user's answer before writing.
 
 - **Scope:** this gate binds the session talking to the user. Opus workers building an approved plan inside an isolated worktree are exempt: they edit freely, and the gate moves to the final diff (Gate 2 in the `build-policy` skill). Workers never call `AskUserQuestion`; when blocked, they return the question to the orchestrator.
-- **Background jobs:** local commits on the job's own worktree branch are fine, so work survives cleanup. Push, open PRs or merge only after the user approves the final diff.
+- **Background jobs** (sessions started with `claude --bg`): local commits on the job's own worktree branch are fine, so work survives the end of the session. They don't survive deleting the branch, which `orch cleanup` does. Push, open PRs or merge only after the user approves the final diff.
+- **The only files that need no approval** are generated records: the untracked handoff files, and the briefs, answers and usage records of external agents in `~/.claude/ext-agents/`.
 
 ## Engineering and AI/ML principles
 - **Technical decisions:** optimize for correctness, maintainability and clean architecture; give minimal weight to development time. Push back on shortcuts that add tech debt.
@@ -21,7 +22,8 @@ Before creating or editing any file (unless told "auto-apply" or "skip confirmat
 - **Ambiguity:** ask a crisp clarifying question instead of silently guessing on requirements or design.
 
 ## Builds
-- **Before any build, fix, refactor or experiment**, load the `build-policy` skill: lanes, tracks, gates, reviews, routing, worker model and the harness freeze live there.
+- **Before any build, fix, refactor or experiment**, load the `build-policy` skill (`~/.claude/skills/build-policy/SKILL.md`): lanes, tracks, gates, reviews, routing, worker model and the harness freeze live there.
+- **Workers don't load it.** They follow their brief: build, test, commit and report. They skip tracks, grilling, gates and reviews, which belong to the orchestrator. The other rules here still bind them.
 - **PR-only:** never push or merge to the default branch; changes land through a GitHub PR after the user's approval.
 - **Heavy local jobs** (training, big test suites, process pools) run via `heavy-slot -- <cmd>`.
 - **No secrets or private data to external agents**, ever. What counts is in `build-policy` §2.
@@ -34,4 +36,4 @@ Before creating or editing any file (unless told "auto-apply" or "skip confirmat
 - One task per session; effort to match (low/medium for mechanical work).
 
 ## Handoff
-At 300k tokens, a rate limit, a final push, or when the user says "handoff": stop new work, Read `~/.claude/skills/handoff/SKILL.md` and follow it yourself; don't wait for the user to type `/handoff`. Workers started by `orch` are exempt: `orch` hands their work on.
+At 300k tokens, a rate limit, a final push, or when the user says "handoff": stop new work, Read `~/.claude/skills/handoff/SKILL.md` and follow it yourself; don't wait for the user to type `/handoff`. Workers are exempt: `orch` hands their work on.

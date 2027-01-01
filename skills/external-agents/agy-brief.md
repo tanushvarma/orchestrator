@@ -18,4 +18,5 @@ The current design, then each attempt with its result (numbers where they exist)
 One question.
 
 ## Required output
-2–3 options with trade-offs, your pick, your confidence (0–100%), and what evidence would change your mind.
+1. 2–3 options with trade-offs, your pick, your confidence (0–100%), and what evidence would change your mind.
+2. The full decision tree under that question: every decision still to make, which ones depend on which, and your recommendation for each.
