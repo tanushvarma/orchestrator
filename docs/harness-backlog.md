@@ -7,7 +7,7 @@ Exemption: a breakage, meaning something that blocks project work, is fixed imme
 ## Backlog
 
 - Codex coding mode: `ext-agent` always runs Codex read-only, and `~/.codex/AGENTS.md` tells every run it is a reviewer.
-- `orch spawn` prefixes task ids with the repo even when the slug already has it (`santa-santa-refresh-017`).
+- `orch spawn` prefixes task ids with the repo even when the slug already has it (`demo-demo-refresh-017`).
 
 ## Applied
 - 2026-12-31 (exception to the 2-week cadence, the owner's request): no pinned model versions; workers use the `opus` alias, ext-agent resolves the newest agy version, Codex uses its own default.

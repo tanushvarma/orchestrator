@@ -177,7 +177,7 @@ def test_worker_run_keeps_task_added_meanwhile(env, monkeypatch):
     def during(task_id, on_live):
         with orch._ledger_lock():
             ledger = orch.load_ledger()
-            ledger["tasks"]["novartis-core"] = _task(env.tmp, "novartis-core", status="running")
+            ledger["tasks"]["demo-core"] = _task(env.tmp, "demo-core", status="running")
             orch.save_ledger(ledger)
         on_live({"last_context_tokens": 800, "last_context_pct": 0.4})
 
@@ -185,7 +185,7 @@ def test_worker_run_keeps_task_added_meanwhile(env, monkeypatch):
     orch.cmd_resume(_resume_args("a"))
 
     tasks = env.read()["tasks"]
-    assert tasks["novartis-core"]["status"] == "running"
+    assert tasks["demo-core"]["status"] == "running"
     assert tasks["a"]["turns"] == 2
 
 
