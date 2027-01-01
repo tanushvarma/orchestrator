@@ -6,7 +6,7 @@
 
 ## Context
 
-The tmux setup moved to T3 Code earlier the same day (ADR 0007). Tanush then chose Herder (github.com/herder-sh/herder, v0.28.5): a per-machine daemon that hosts agent sessions on their own worktrees and branches, a hub, a macOS app and a phone app. Herder runs Claude Code, Codex, Cursor, Grok and OpenCode; it has no Antigravity or Gemini adapter.
+The tmux setup moved to T3 Code earlier the same day (ADR 0007). The owner then chose Herder (github.com/herder-sh/herder, v0.28.5): a per-machine daemon that hosts agent sessions on their own worktrees and branches, a hub, a macOS app and a phone app. Herder runs Claude Code, Codex, Cursor, Grok and OpenCode; it has no Antigravity or Gemini adapter.
 
 ## Decision
 
@@ -16,7 +16,7 @@ The tmux setup moved to T3 Code earlier the same day (ADR 0007). Tanush then cho
 4. **Context Guard / Relay:** unchanged from ADR 0007 (instruction footer at ~28%, fresh session fast-forwarded onto the previous branch, max 3 relays).
 5. **Accounts:** one login per provider (`claude-main`, `codex-main`, `cursor-main`, plus `agy`), `[failover] pin = true`, no account pooling or CLIProxyAPI (Herder's README warns pooling can get accounts flagged).
 6. **Machine limits:** `[resources] max_turns = 3` (orchestrator + 2 workers) and `nice = 10` on the 16 GB Mac; the skill also caps concurrent implementation sessions at 2.
-7. **Projects:** the seven managed repos (now including 6-diffgate) are declared by GitHub remote and path in `~/.config/herder/daemon.toml`, plus the orchestrator folder as a local-only repo (default mode `full_access`). An old duplicate weaver-histo clone is excluded.
+7. **Projects:** the seven managed repos (one added with this change) are declared by GitHub remote and path in `~/.config/herder/daemon.toml`, plus the orchestrator folder as a local-only repo (default mode `full_access`). An old duplicate clone of one repo is excluded.
 8. **Edit approval:** the global Claude rule exempts delegated Herder worker sessions (their task text says so); the user's own sessions still ask before each edit.
 
 ## Consequences

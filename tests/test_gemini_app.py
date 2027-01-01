@@ -79,6 +79,7 @@ def test_bad_args_stop_before_the_lock(tmp_path, argv):
     assert not (tmp_path / "ui.lock").exists()
 
 
+@needs_swift
 def test_set_model_is_by_hand(tmp_path):
     r = _run(["set-model", "Neon"], tmp_path)
     assert r.returncode == 2 and "cannot change the model" in r.stdout
