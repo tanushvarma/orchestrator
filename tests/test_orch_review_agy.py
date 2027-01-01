@@ -49,7 +49,9 @@ class Env:
         self.common_dir.mkdir(parents=True)
         self.repos_file = tmp_path / "repos.json"
         self.repos_file.write_text(json.dumps({"repos": {"demo": {"path": str(tmp_path / "repo")}}}))
-        self.rubric_file = tmp_path / "review.md"
+        self.hub = tmp_path / "hub"
+        self.rubric_file = self.hub / "rules" / "review.md"
+        self.rubric_file.parent.mkdir(parents=True)
         self.rubric_file.write_text("RUBRIC-SENTINEL\n")
         ledger = {
             "tasks": {
@@ -76,8 +78,12 @@ class Env:
         monkeypatch.setattr(orch, "EXT_AGENT_BIN", ext)
         monkeypatch.setattr(orch, "LEDGER_FILE", self.ledger_file)
         monkeypatch.setattr(orch, "LEDGER_LOCK_FILE", tmp_path / "state" / "ledger.lock")
+        self.ledger_ops: list[str] = []
+        for name in ("_ledger_lock", "save_ledger"):
+            monkeypatch.setattr(orch, name, self._spy(name, getattr(orch, name)))
         monkeypatch.setattr(orch.shutil, "which", lambda name: f"/usr/bin/{name}")
         monkeypatch.setattr(orch, "_find_cursor_agent", lambda: "/usr/bin/cursor-agent")
+        monkeypatch.setattr(orch, "HUB_DIR", self.hub)
         monkeypatch.setattr(orch, "REPOS_FILE", self.repos_file)
         monkeypatch.setattr(orch, "REVIEW_RUBRIC_FILE", self.rubric_file, raising=False)
 
@@ -91,6 +97,10 @@ class Env:
                 out = "?? private-notes.txt"
             elif cmd == ["git", "rev-parse", "--git-common-dir"]:
                 out = f"{self.common_dir}\n"
+            elif cmd == ["git", "rev-parse", "--show-toplevel"]:
+                out = f"{cwd}\n"
+            elif cmd[:3] == ["git", "worktree", "list"]:
+                out = f"worktree {self.common_dir.parent}\nbare\n\nworktree {wt}\nHEAD {self.head}\n\n"
             elif cmd[:2] == ["git", "rev-parse"]:
                 out = self.head + "\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
@@ -114,6 +124,13 @@ class Env:
 
         monkeypatch.setattr(orch, "_run_codex_review", fake_codex)
         monkeypatch.setattr(orch, "_run_cursor_review", fake_cursor)
+
+    def _spy(self, name, real):
+        def wrapper(*args, **kw):
+            self.ledger_ops.append(name)
+            return real(*args, **kw)
+
+        return wrapper
 
     def _fake_agy(self, cmd, **kw):
         if cmd[0] == "git":  # only reached when a test keeps the real run()

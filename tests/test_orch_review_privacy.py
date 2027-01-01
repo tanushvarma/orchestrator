@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,8 @@ def _assert_refused(env, reviewer, reason):
     assert "'demo'" in message and reason in message
     assert env.calls == []  # no ext-agent, codex or cursor
     assert env.ledger_file.read_bytes() == before
+    assert env.ledger_ops == []  # no lock taken, nothing saved
+    assert not orch.LEDGER_LOCK_FILE.exists()
     assert not env.logs.exists()
 
 
@@ -103,11 +106,18 @@ def test_missing_repos_file_is_refused(tmp_path, monkeypatch, reviewer):
         (b'{"repos": ["demo"]}', 'no valid "repos" object'),
         (b'{"repos": {"demo": true}}', "no valid entry"),
         (b'{"repos": {"demo": {}}}', "no valid entry"),
+        (b'{"repos": {"demo": {"path": "REPO", "external_agents": false, "external_agents": true}}}', "duplicate key"),
+        (b'{"repos": {"demo": {"path": "REPO"}}, "budget": NaN}', "NaN"),
+        (b'{"repos": {"demo": {"path": "REPO"}}, "budget": -Infinity}', "-Infinity"),
+        (b'{"repos": {"demo": {"path": "REPO"}, "bad": "x"}}', "alias 'bad'"),
+        (b'{"repos": {"demo": {"path": "REPO"}, "bad": {"path": ""}}}', "alias 'bad'"),
+        (b'{"repos": {"demo": {"path": "REPO"}, "bad": {"path": 3}}}', "alias 'bad'"),
+        (b'{"repos": {"demo": {"path": "REPO"}, "bad": {"path": "/x", "external_agents": "no"}}}', "true or false for alias 'bad'"),
     ],
 )
 def test_malformed_repos_file_is_refused(tmp_path, monkeypatch, reviewer, content, reason):
     env = Env(tmp_path, monkeypatch)
-    env.repos_file.write_bytes(content)
+    env.repos_file.write_bytes(content.replace(b"REPO", str(tmp_path / "repo").encode()))
     _assert_refused(env, reviewer, reason)
 
 
@@ -148,7 +158,38 @@ def test_registered_path_that_is_not_a_repo_is_refused(real_git, tmp_path, path)
     _set_worktree(real_git, _make_repo(tmp_path / "private"))
     (tmp_path / "plain-dir").mkdir()
     _register(real_git, {"demo": {"path": str(tmp_path / path)}})
+    _assert_refused(real_git, "codex", "not the root of a git repo")
+
+
+def test_registered_subfolder_of_a_repo_is_refused(real_git, tmp_path):
+    _set_worktree(real_git, _make_repo(tmp_path / "private"))
+    (tmp_path / "private" / "sub").mkdir()
+    _register(real_git, {"demo": {"path": str(tmp_path / "private" / "sub"), "external_agents": True}})
+    _assert_refused(real_git, "codex", "not the root of a git repo")
+
+
+def test_task_worktree_that_is_a_subfolder_is_refused(real_git, tmp_path):
+    wt = _make_repo(tmp_path / "open")
+    (wt / "sub").mkdir()
+    _set_worktree(real_git, wt / "sub")
+    _register(real_git, {"demo": {"path": str(tmp_path / "open"), "external_agents": True}})
     _assert_refused(real_git, "codex", "does not belong to")
+
+
+def test_worktree_git_does_not_list_is_refused(real_git, tmp_path):
+    wt = _make_repo(tmp_path / "open")
+    shutil.copytree(wt, tmp_path / "copy")  # same .git file, so the same common dir, but never registered
+    _set_worktree(real_git, tmp_path / "copy")
+    _register(real_git, {"demo": {"path": str(tmp_path / "open"), "external_agents": True}})
+    _assert_refused(real_git, "codex", "does not belong to")
+
+
+@pytest.mark.parametrize("flag_gone", [{}, {"external_agents": False}])
+def test_another_alias_with_a_path_not_on_disk_does_not_refuse(real_git, tmp_path, flag_gone):
+    _set_worktree(real_git, _make_repo(tmp_path / "open"))
+    _register(real_git, {"gone": {"path": str(tmp_path / "gone"), **flag_gone}, "demo": {"path": str(tmp_path / "open")}})
+    orch.cmd_review(_args())
+    assert real_git.calls == ["agy", "codex"]
 
 
 @pytest.mark.parametrize("flag", [{}, {"external_agents": True}])
@@ -158,6 +199,60 @@ def test_registered_worktree_is_allowed_through_tilde_and_symlink(real_git, flag
     _register(real_git, {"demo": {"path": "~/link", **flag}})
     orch.cmd_review(_args())
     assert real_git.calls == ["agy", "codex"]
+
+
+def _revoke(env):
+    _register(env, {"demo": {"path": str(env.tmp / "repo"), "external_agents": False}})
+
+
+@pytest.mark.parametrize("reviewer", ["codex", "both"])
+def test_permission_revoked_during_agy_stops_the_other_reviewers(tmp_path, monkeypatch, capsys, reviewer):
+    env = Env(tmp_path, monkeypatch)
+    env.during_agy = lambda: _revoke(env)
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args(reviewer))
+    assert env.calls == ["agy"]
+    assert exc.value.code.count("external_agents is false") == 1
+    assert "Already run: agy." in exc.value.code
+    assert "AGY FIRST-CHECK" in capsys.readouterr().out  # the finished review is not lost
+
+
+@every_reviewer
+def test_permission_revoked_before_the_first_dispatch_sends_nothing(tmp_path, monkeypatch, reviewer):
+    env = Env(tmp_path, monkeypatch)
+    real_reserve = orch.reserve_review_num
+
+    def reserve_then_revoke(task_id):
+        num = real_reserve(task_id)
+        _revoke(env)
+        return num
+
+    monkeypatch.setattr(orch, "reserve_review_num", reserve_then_revoke)
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args(reviewer))
+    assert env.calls == []
+    assert "external_agents is false. Nothing was sent." in exc.value.code
+
+
+def test_permission_revoked_between_codex_and_cursor_keeps_the_finished_review(tmp_path, monkeypatch, capsys):
+    env = Env(tmp_path, monkeypatch)
+    real_check = orch._external_review_refusal
+    checks = []
+
+    def check(task, wt):
+        checks.append(1)
+        if len(checks) == 4:  # start, agy, then whichever of codex and cursor starts first
+            _revoke(env)
+        return real_check(task, wt)
+
+    monkeypatch.setattr(orch, "_external_review_refusal", check)
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args("both"))
+    assert len(env.calls) == 2 and env.calls[0] == "agy"
+    ran = env.calls[1]
+    assert f"Already run: agy, {ran}." in exc.value.code
+    assert set(env.task["last_review_logs"]) == {ran}
+    assert f"=== {ran.upper()} REVIEW ===" in capsys.readouterr().out
 
 
 def test_ext_agent_refusal_still_lets_an_authorized_codex_review_run(tmp_path, monkeypatch, capsys):
@@ -175,6 +270,9 @@ def test_prompts_carry_the_rubric_and_no_private_local_text(real_git, tmp_path, 
     _set_worktree(env, wt)
     _register(env, {"demo": {"path": str(tmp_path / "open"), "external_agents": True}})
     (wt / "UNTRACKED-MARKER.txt").write_text("private\n")
+    _git(wt, "branch", "PRIVATE-REF-MARKER")
+    _git(wt, "config", "log.decorate", "full")
+    _git(wt, "config", "color.ui", "always")
     (env.home / ".codex").mkdir()
     (env.home / ".codex" / "AGENTS.md").write_text("AGENTS-MARKER\n")
 
@@ -199,6 +297,10 @@ def test_prompts_carry_the_rubric_and_no_private_local_text(real_git, tmp_path, 
         assert "UNTRACKED-MARKER" not in text
         assert "AGENTS-MARKER" not in text
         assert ".codex/AGENTS.md" not in text
+        assert "PRIVATE-REF-MARKER" not in text
+        assert "\x1b" not in text
+    for name in set(sent) - {"agy"}:
+        assert " add x\n" in sent[name]
 
 
 @every_reviewer
@@ -213,6 +315,20 @@ def test_unusable_rubric_stops_before_any_reviewer(tmp_path, monkeypatch, review
     assert env.calls == []
     assert env.ledger_file.read_bytes() == before
     assert not env.logs.exists()
+
+
+def test_rubric_symlinked_from_outside_the_hub_is_refused(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
+    private = tmp_path / "home" / ".codex" / "AGENTS.md"
+    private.parent.mkdir(parents=True)
+    private.write_text("AGENTS-MARKER\n")
+    env.rubric_file.unlink()
+    env.rubric_file.symlink_to(private)
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args())
+    assert "review rubric" in exc.value.code and "outside" in exc.value.code
+    assert env.calls == []
+    assert env.ledger_ops == []
 
 
 def test_rubric_ships_with_the_repo():

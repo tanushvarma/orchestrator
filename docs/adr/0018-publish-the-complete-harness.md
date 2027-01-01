@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2027-01-01
-- **Amends:** ADR 0003 (decisions 2 and 3) and ADR 0004 (decision 2) on the rubric location and review prompt; ADR 0014 (decisions 1-3); ADR 0015 (decisions 1, 3 and 6); ADR 0016 (decision 1).
+- **Amends:** ADR 0003 (decisions 2 and 3) and ADR 0004 (decision 2) on the rubric location and review prompt; ADR 0014 (decisions 1-3); ADR 0015 (decisions 1, 3, 4 and 6, and its review amendment); ADR 0016 (decision 1).
 
 ## Context
 The harness was only partly in this repo: the workflow rules, the review rubric and several tools lived in the owner's home directory, so a clone did not give a working setup. Review also leaked. `orch review` ignored `external_agents: false`: `ext-agent` refused the repo, `orch` logged that as "agy skipped" and ran Codex anyway. Codex and Cursor prompts also listed untracked file names.
@@ -12,11 +12,11 @@ The review changes (the "no" in 3, and 8) ship with this ADR. The rest lands in 
 
 1. **One repo, one source of truth.** This repo is the complete harness, and the owner runs it from the same checkout everyone else clones. `orch setup` links it into place. There is no plugin in v1: plugins can't load always-on rules or put commands in the normal terminal.
 2. **Rules are public, personal data is not.** Workflow rules are published. Personal preferences, repo lists and state stay outside the repo, in `~/.config/orchestrator` and `~/.local/state/orchestrator`.
-3. **External AI tools need an explicit yes or no per repo; unknown means no.** `orch review` now refuses, before any reviewer runs, when the repo list is unusable, the alias is unknown, the value is not yes, or the worktree belongs to another repo. Nothing overrides a refusal. Until a later PR requires an explicit answer, a missing `external_agents` key still counts as yes.
+3. **External AI tools need an explicit yes or no per repo; unknown means no.** `orch review` now refuses when any entry in the repo list is invalid, the alias is unknown, the answer is no, or the worktree is not one of the registered repo's own. It checks first thing and again right before each reviewer starts, so permission withdrawn mid-review stops the rest. Nothing overrides a refusal. Until a later PR requires an explicit answer, a missing `external_agents` key still counts as yes.
 4. **Worker permission mode has no default.** It is chosen at setup.
 5. **Review fallback.** Without Codex, review falls back to Cursor, then to a read-only Claude reviewer labelled as the same model family as the worker.
 6. **The orchestrator role loads through the `orch-claude` launcher,** not the repo's `CLAUDE.md`, so opening the repo does not turn a session into the orchestrator. This changes the "orchestrator `CLAUDE.md`" layer of ADR 0015 decision 1 and the location in ADR 0014 decision 1.
-7. **Optional tools may be missing.** agy, Codex, Cursor and CodeRabbit are optional, and the gate says which ones did not run. ADR 0014 (decisions 2 and 3) and ADR 0015 (decision 3 and its review amendment) made agy, Codex and, on correctness-core code, CodeRabbit fixed steps; `--reviewer both` required Codex (ADR 0015 decision 6).
+7. **Optional tools may be missing.** agy, Codex, Cursor and CodeRabbit are optional, and the gate says which ones did not run. ADR 0014 (decisions 2 and 3) and ADR 0015 (decision 3) made agy and Codex fixed steps, ADR 0015 decision 4 did the same for the agy architect call, and its review amendment for CodeRabbit on correctness-core diffs. `--reviewer both` required Codex (ADR 0015 decision 6).
 8. **One rubric, private prompts.** Every reviewer gets the rubric from `rules/review.md` inline, and no prompt contains the working tree status. This changes the Codex prompt that ADR 0016 decision 1 kept unchanged; agy and Codex stay blind to each other.
 9. **Freeze exemption.** The owner approved a one-time exemption from the two-week harness batch (ADR 0015 decision 10) on 2027-01-01, for this project only.
 

@@ -3,7 +3,7 @@
 - **Status:** Accepted (amended 2026-12-26)
 - **Date:** 2026-12-12
 - **Supersedes:** the tiered-review decision of ADR 0004 (decision 1), the notification and handoff parts of ADR 0009 (decision 4), and the Cursor second-opinion part of ADR 0014 (decision 3).
-- **Amended by ADR 0018** (2027-01-01): the orchestrator role loads through `orch-claude` (decision 1), and external tools are optional (decisions 3 and 6).
+- **Amended by ADR 0018** (2027-01-01): the orchestrator role loads through `orch-claude` (decision 1), and external tools are optional, including the agy architect call (decisions 3, 4 and 6, and the review amendment).
 
 ## Context
 The same rules (tracks, reviewer routing, merge policy, heavy jobs, grilling) were written in several places: the global `CLAUDE.md`, the orchestrator `CLAUDE.md`, the orchestrator runbook, the `external-agents` skill and memory files. They drifted apart. Medium-sized changes had no clear route, a Feature build could call agy PRO twice, and Cursor was both "fallback only" and "second reviewer for risky diffs" depending on the file. Workers never load skills, so rules kept only in skills did not reach them. Moshi phone pushes were no longer used, but `orch` and `agent-notify` still called `moshi-hook`. Frequent mid-project harness tweaks cost more than they saved.
