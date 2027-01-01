@@ -222,3 +222,5 @@ If a finding is in a commit that can't be rewritten and you accept it, add `<ful
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+The skills in [skills/vendor](skills/vendor/README.md) keep their own licences.
