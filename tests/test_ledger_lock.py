@@ -514,7 +514,7 @@ def test_overlapping_spawn_processes_keep_every_record(tmp_path):
     worker.chmod(0o755)
 
     n = 4
-    git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+    git_env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"}
     repos = {}
     for i in range(n):
@@ -785,3 +785,22 @@ def test_unchanged_mutation_does_not_rewrite_the_file(env):
     assert orch.write_own_fields(stale, {"turns": 9}) is False
     assert orch.update_task_fields("a", {"turns": 1}) is True  # same value as stored
     assert env.file.stat().st_ino == ino
+
+
+@pytest.mark.parametrize("command", ["cleanup", "merge", "merge --open"])
+def test_finished_merge_and_cleanup_are_reported_when_the_ledger_vanished(env, monkeypatch, capsys, command):
+    env.write({"tasks": {"a": _task(env.tmp, "a", claim_id="c", created_at="t0")}})
+
+    def hook(cmd):
+        if cmd[:3] in (["git", "branch", "-D"], ["gh", "pr", "create"]):
+            orch.LEDGER_FILE.unlink(missing_ok=True)
+
+    fake_run, _ = _fake_run_factory(hook)
+    monkeypatch.setattr(orch, "run", fake_run)
+    if command == "cleanup":
+        orch.cmd_cleanup(argparse.Namespace(task_id="a"))
+    else:
+        orch.cmd_merge(argparse.Namespace(task_id="a", open="--open" in command, title=None, body=None))
+    out = capsys.readouterr()
+    assert out.out.strip() and "not recorded" in out.err
+    assert not orch.LEDGER_FILE.exists()

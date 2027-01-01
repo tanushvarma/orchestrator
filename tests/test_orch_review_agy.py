@@ -85,6 +85,7 @@ class Env:
         monkeypatch.setattr(orch, "_find_cursor_agent", lambda: "/usr/bin/cursor-agent")
         monkeypatch.setattr(orch, "HUB_DIR", self.hub)
         monkeypatch.setattr(orch, "REPOS_FILE", self.repos_file)
+        monkeypatch.setenv("ORCH_CONFIG_DIR", str(tmp_path))
         monkeypatch.setattr(orch, "REVIEW_RUBRIC_FILE", self.rubric_file, raising=False)
 
         def fake_git(cmd, cwd=None, check=True, capture=True):

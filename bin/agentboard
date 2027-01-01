@@ -400,12 +400,12 @@ def load_ledger(path: str) -> dict:
 
 def ledger_file() -> str:
     own = os.environ.get("AGENTBOARD_LEDGER")
-    return own if own is not None else str(orch_paths.state_dir() / "ledger.json")
+    return str(orch_paths.state_dir() / "ledger.json") if own is None else orch_paths.expand_user(own)
 
 
 def local_root() -> str:
     own = os.environ.get("AGENTBOARD_LOCAL_ROOT")
-    return own if own is not None else str(orch_paths.state_dir() / "local")
+    return str(orch_paths.state_dir() / "local") if own is None else orch_paths.expand_user(own)
 
 
 @dataclass

@@ -40,6 +40,7 @@ handoff thread id), last_reply.md (latest reply in that thread). chat.pid marks 
 Exit: 0 ok, 2 empty prompt/unknown model, 3 server failed, wait timed out or no usable state folder, 4 request failed, 130 cancelled.
 """
 import asyncio
+import errno
 import fcntl
 import json
 import os
@@ -112,7 +113,7 @@ class ComputeError(Fail):
 
 def load_registry() -> dict:
     try:
-        path = Path(env("LOCAL_LLM_REGISTRY") or orch_paths.local_models_file())
+        path = Path(orch_paths.expand_user(env("LOCAL_LLM_REGISTRY", "")) or orch_paths.local_models_file())
     except orch_paths.PathError as e:
         raise Fail(3, str(e))
     try:
@@ -972,7 +973,25 @@ class LocalChatApp(App):
         self.query_one("#prompt").focus()
 
 
+def _check_state_writable() -> None:
+    """The chat writes here as soon as it starts, when it is too late for a one-line error."""
+    orch_paths.make_private_dir(STATE)
+    if not os.access(STATE, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(STATE))
+
+
 def main(argv: list[str]) -> int:
+    try:
+        return _main(argv)
+    except OSError as e:
+        problem = orch_paths.folder_problem(e, STATE)
+        if problem is None:
+            raise
+        print(f"ask-local: {problem}", file=sys.stderr)
+        return 3
+
+
+def _main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))  # still writes the end record
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
@@ -1014,6 +1033,7 @@ def main(argv: list[str]) -> int:
             return 2
         return to_chat(text)
     if argv[:1] == ["--chat"]:
+        _check_state_writable()
         try:
             return LocalChatApp().run() or 0
         except Fail as e:
