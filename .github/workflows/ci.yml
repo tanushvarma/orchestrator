@@ -39,9 +39,9 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [[ "$BASE" =~ ^0+$ ]]; then
-            echo "New branch, so there is no earlier commit to compare with: checking files only."
-            tools/leak-check
-          else
+          # After a force push or on a new branch there is no usable earlier commit: check them all.
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             tools/leak-check --base "$BASE"
+          else
+            tools/leak-check --all
           fi
