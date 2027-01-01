@@ -15,7 +15,8 @@
       "path": "~/Workspace/demo-project",
       "github": "your-user/demo-project",
       "default_branch": "main",
-      "test_cmd": "pytest -q"
+      "test_cmd": "pytest -q",
+      "external_agents": false
     }
   }
 }

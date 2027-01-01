@@ -12,7 +12,7 @@ The review changes (the "no" in 3, and 8) ship with this ADR. The rest lands in 
 
 1. **One repo, one source of truth.** This repo is the complete harness, and the owner runs it from the same checkout everyone else clones. `orch setup` links it into place. There is no plugin in v1: plugins can't load always-on rules or put commands in the normal terminal.
 2. **Rules are public, personal data is not.** Workflow rules are published. Personal preferences, repo lists and state stay outside the repo, in `~/.config/orchestrator` and `~/.local/state/orchestrator`.
-3. **External AI tools need an explicit yes or no per repo; unknown means no.** `orch review` now refuses when any entry in the repo list is invalid, the alias is unknown, the answer is no, or the worktree is not one of the registered repo's own. It checks first thing and again right before each reviewer starts, so permission withdrawn mid-review stops the rest. Nothing overrides a refusal. Until a later PR requires an explicit answer, a missing `external_agents` key still counts as yes.
+3. **External AI tools need an explicit yes or no per repo; unknown means no.** `orch review` now refuses when any entry in the repo list is invalid, the alias is unknown, the answer is no, or the worktree is not one of the registered repo's own. It checks first thing and again right before each reviewer starts, so permission withdrawn mid-review stops the rest. Nothing overrides a refusal. A missing `external_agents` key counted as yes when this ADR was accepted; since the amendment on `ext-agent` and `heavy-slot` below it is a no.
 4. **Worker permission mode has no default.** It is chosen at setup.
 5. **Review fallback.** Without Codex, review falls back to Cursor, then to a read-only Claude reviewer labelled as the same model family as the worker.
 6. **The orchestrator role loads through the `orch-claude` launcher,** not the repo's `CLAUDE.md`, so opening the repo does not turn a session into the orchestrator. This changes the "orchestrator `CLAUDE.md`" layer of ADR 0015 decision 1 and the location in ADR 0014 decision 1.
@@ -57,3 +57,20 @@ Also:
 - **Looking creates nothing.** Folders are made on the first write, readable only by the user.
 - **A tool's own setting still wins for that tool:** `AGENTBOARD_LEDGER`, `AGENTBOARD_LOCAL_ROOT`, `LOCAL_LLM_REGISTRY`.
 - **The focus timer keeps running during a conflict.** It uses the ledger only to label sessions, so it shows the problem and carries on.
+
+## Amendment 2027-01-01: `ext-agent`, `heavy-slot` and an explicit yes
+
+`bin/ext-agent` and `bin/heavy-slot` are now in this repo. `orch` runs the `ext-agent` next to it, and the worker rule names this checkout's `heavy-slot`.
+
+**Permission (decision 3).**
+
+- **Breaking change: no answer is a no.** Only `"external_agents": true` is a yes. A missing key refuses that repo and no other. A value that is not true or false still makes the whole list invalid.
+- **One check, in `lib/external_agents.py`,** for `orch review` and `ext-agent`. The old `ext-agent` had its own, which let everything through when the list was missing or broken.
+- **Two aliases for one repo:** both must say yes. A missing answer under either is a no, because it is not a yes.
+- **`ext-agent` goes by folder.** Any folder inside a registered repo or its worktrees is that repo. Any other git repo is refused, including one nested inside a registered repo.
+- **Outside a git repo** nothing can keep private files out, so `-d` is refused. Without `-d` the agent runs in a new empty folder. The repo list must be valid there too: one rule, no exceptions.
+- **A refusal is final.** It exits 2 and starts with `ext-agent: refused:`. `orch review` ends on that line, and only warns on other failures.
+
+**What reaches a prompt.** `ext-agent` adds commit ids instead of ref names, and uses fixed `git log` and `git diff` formats, so the user's git config can't add text. Folders named like secrets or credentials are now left out of the pasted diff, not just files, in any letter case. No git hook runs in the clean checkout: one could copy `.env` into it. `orch review` still sends the task's own branch and base names.
+
+**`heavy-slot`** keeps the old folders (`$TMPDIR/heavy-slots/<n>/pid`), so old and new copies share the limit. New copies look at slots under one file lock, and check a slot again half a second after taking it, because an old copy can still delete it. A slot without a pid is freed after 10 seconds. If `heavy-slot` itself is killed with `kill -9`, the command keeps running and new copies treat the slot as taken until it ends.

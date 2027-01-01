@@ -12,7 +12,7 @@ orchestrator runs several AI coding agents across your repos from one terminal o
 - **Agents that don't collide.** Each worker gets its own [git worktree](https://git-scm.com/docs/git-worktree) (a separate folder for the same repo) and its own branch.
 - **A second opinion.** A different AI model reviews the diff, read-only, before you approve it.
 - **Long tasks that keep going.** When a worker's context gets too full, a fresh worker takes over from a written note.
-- **A privacy switch per repo.** Mark a repo as closed and `orch review` refuses to send it to outside reviewers.
+- **A privacy switch per repo.** Outside AI tools see a repo only after you say yes for it. No answer means no.
 - **One place to look.** A local task list and a live terminal dashboard show what your agents are doing.
 
 ## How it works
@@ -44,7 +44,9 @@ Long sessions re-read a lot of text, which uses up tokens. So `orch` stops a wor
   <img src="docs/images/privacy-light.svg" width="880" alt="Repo A is marked external_agents false: orch review refuses it and nothing is sent to any reviewer. Repo B is marked external_agents true: permission is checked at the start, again before agy, and again before Codex. If it changes to false mid-review, the next reviewer does not start.">
 </picture>
 
-Set `"external_agents": false` on a repo and `orch review` stops before anything is sent. For an allowed repo, it checks again right before each reviewer starts. A broken repo list or an unknown repo also means no. **For now, a repo with no `external_agents` setting counts as yes**, so set it on every repo.
+Every repo in `repos.json` needs an answer: `"external_agents": true` lets outside AI tools (agy, Codex, Cursor) see it, and `false` keeps them out. The example file says `false`, so nothing leaves until you decide. `orch review` and `ext-agent` use the same check, at the start and again right before each tool starts. A missing answer, an unknown repo or a broken repo list also means no, and there is no way around a no. If a repo is listed under two names, both need `true`.
+
+**Breaking change:** a repo without the setting used to count as yes. Now it is refused, and the message names the line to add. Other repos are not affected.
 
 ## Quick start
 
@@ -122,7 +124,7 @@ Both stay on your machine. The variables take a full path or one that starts wit
 - **Workers run with permission prompts off.** They can run commands, edit files and use the network as you, without asking. Only give them code and briefs you trust.
 - **The blocked commands are not a sandbox.** `orch` blocks `git push`, `gh pr create`, `gh pr merge` and `kaggle` in workers. That stops simple mistakes. It does not stop a script that does the same thing.
 - **A worktree is not a wall.** It keeps changes apart. It doesn't stop a worker from reading or changing other files on your Mac.
-- **The privacy switch covers `orch review` only.** Workers are Claude Code sessions, so what they read still goes to Claude. `orch merge` still pushes the branch to GitHub.
+- **The privacy switch covers `orch review` and `ext-agent` only.** It can't stop a worker or you from starting `codex` or `agy` directly. Workers are Claude Code sessions, so what they read still goes to Claude. `orch merge` still pushes the branch to GitHub.
 - **Reviewers see more than the diff.** They also get the task brief and commit titles. Codex and Cursor can open other files in the worktree, and may be able to read other files on your Mac too. Read-only stops them from changing files, not from reading them.
 - **It uses your own accounts.** Every worker, handoff and review counts against your plans or API bills. One `spawn` can use up to four workers in a row: the first, plus three handoffs.
 
@@ -147,9 +149,11 @@ Both stay on your machine. The variables take a full path or one that starts wit
 | `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy, the Gemini web app and the local model. |
 | `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. The 300k message points to `~/.claude/skills/handoff/SKILL.md`, which isn't in this repo yet. |
 | `bin/ask-local` | Sends a prompt to a local llama.cpp model from `local-models.json`, or opens a full-screen chat, so agents and scripts can do small text jobs offline. |
+| `bin/ext-agent` | Gives one read-only task to agy, Codex or Cursor and saves the prompt and the answer in `~/.claude/ext-agents`, readable only by you. In a git repo the tool gets a clean checkout of the last commit, without ignored or untracked files. Outside one it gets an empty folder, and `-d` is refused. Codex jobs ask agy first. The options are at the top of the file. |
+| `bin/heavy-slot` | Runs a heavy command, such as training or a big test suite, when one of two machine-wide slots is free: `bin/heavy-slot -- <cmd>`. Set `HEAVY_SLOTS` or `-n` for another number. `orch` tells every worker to use it. |
 | `bin/focus` | A pomodoro timer for the tmux status bar. Adds finished focus periods to a daily Markdown note. |
 
-`bin/orch` is plain Python and uses git directly. `orch-hud`, `agentboard`, `ask-local` and `focus` are single-file [uv scripts](https://docs.astral.sh/uv/guides/scripts/) that fetch what they need on first run.
+`bin/orch` and `bin/heavy-slot` are plain Python, and `bin/ext-agent` is a zsh script that needs `python3` too. `orch-hud`, `agentboard`, `ask-local` and `focus` are single-file [uv scripts](https://docs.astral.sh/uv/guides/scripts/) that fetch what they need on first run.
 
 ## Requirements
 
@@ -164,7 +168,7 @@ Only if you want the feature:
 
 - `codex`: the main reviewer.
 - `cursor-agent` (Cursor CLI): the reviewer to use if you have no Codex, with `--reviewer cursor`.
-- `agy` (Antigravity): design and first review (its PRO model) and research (FLASH). `orch review` calls it through a helper, `ext-agent`, that isn't in this repo yet. Without it, `orch` prints a warning and goes on to Codex.
+- `agy` (Antigravity): design and first review (its PRO model) and research (FLASH). `orch review` calls it through `bin/ext-agent`. Without agy, `orch` prints a warning and goes on to Codex.
 - `gh`: opens and merges pull requests.
 - `llama-server` (llama.cpp) and local GGUF models: for `ask-local`.
 - `tmux`, `osascript` and `spotify_player`: for `bin/focus` only. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to choose where its daily notes go.
@@ -176,7 +180,7 @@ Planned, not built yet. Progress is in [issue #18](../../issues/18).
 - `orch setup` and `orch doctor`, to install everything and check it
 - a choice of permission mode for workers
 - Claude as a fallback reviewer
-- `ext-agent` and the owner's rules and skills in this repo
+- the owner's rules and skills in this repo
 - support for Herder and T3 Code
 - helper agents
 

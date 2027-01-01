@@ -342,6 +342,11 @@ def test_there_is_no_other_repo_list(world):
     assert_refused(world.ext("agy", folder=world.wt, env={"EXT_AGENT_REPOS": str(world.tmp / "mine.json")}), "is false")
 
 
+def test_the_example_list_keeps_outside_ai_out():
+    repos = json.loads((ROOT / "repos.example.json").read_text())["repos"]
+    assert [entry["external_agents"] for entry in repos.values()] == [False]
+
+
 # ------------------------------------------------------------------ outside a repo
 def test_outside_a_repo_an_explicit_folder_is_refused(world):
     (world.plain / "private.txt").write_text("x")
