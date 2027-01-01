@@ -50,10 +50,10 @@ Set `"external_agents": false` on a repo and `orch review` stops before anything
 
 You need the first four items under [Requirements](#requirements). Run `claude` once and sign in first.
 
-**1. Get the code.** Copy this repo's URL from the green **Code** button and use it in place of `REPO_URL`.
+**1. Get the code.**
 
 ```bash
-git clone REPO_URL orchestrator
+git clone https://github.com/tanushvarma/orchestrator.git
 cd orchestrator
 cp repos.example.json repos.json   # list the repos the orchestrator manages
 bin/orch --help
