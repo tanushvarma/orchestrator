@@ -1,6 +1,6 @@
 # agy architect brief
 <!-- agy has none of our context. Fill every "## " section; ext-agent refuses an architect call missing one.
-     Paste text, never links. No private or proprietary data (client data included), secrets, credentials or personal details. -->
+     Paste text, never links. No private or proprietary data (competition and client data included), secrets, credentials or personal details. -->
 
 ## Goal
 What we're building and why.

@@ -56,7 +56,7 @@ Exit codes: 0 answered · 2 usage error (fix the call) or refused (final: no oth
 
 ## Guardrails
 - Read-only unless the brief is a coding task under build-policy §2. Opus writes code first.
-- Private data stays home (build-policy §2). ext-agent refuses repos marked `"external_agents": false`; for a repo without a setting, you refuse. Ask the user whenever unsure whether something counts.
+- Private data stays home: competition or client data, secrets, credentials and personal details never go to Google, OpenAI, Cursor or CodeRabbit (build-policy §2). ext-agent refuses repos marked `"external_agents": false`; for a repo without a setting, you refuse. Ask the user whenever unsure whether something counts.
 - Sanitized clone: `-d` on a git repo runs the agent in a detached worktree of HEAD, so ignored files (data/, .env) are absent and uncommitted changes are invisible; commit first or paste the diff. This stops accidental reads only: an agent could still open an absolute path elsewhere.
 - Headless agy has no shell. ext-agent allows file reads only inside the sanitized worktree, for that call only. A non-empty `denied` or an empty answer means it tried a blocked tool: re-ask, steering it to web search.
 - At most 2 external tasks at once, all tools combined (Mac cap); Gemini web jobs don't count toward it. agy-first runs inside the Codex call, one after the other, so it takes no extra slot, but each Codex job takes about twice as long and makes two external calls.
