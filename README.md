@@ -1,61 +1,209 @@
-# orchestrator
+# Let AI agents write the code. You approve the plan and the merge.
 
-A local-first control hub for running several AI coding agents across multiple repositories from one terminal. A single Claude orchestrator session plans and drives reviews; Claude Code workers do the implementation in isolated git worktrees. agy (Antigravity) is the architect, researcher and first reviewer (PRO), Codex is the second reviewer, CodeRabbit reviews last for correctness-core, and Cursor is a fallback only when Codex is unavailable.
+orchestrator runs several AI coding agents across your repos from one terminal on your Mac, keeps each one in its own copy of the code, and has a different AI review the result.
 
-## How work flows
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.svg">
+  <img src="docs/images/hero-light.svg" width="880" alt="Four steps, left to right. You approve the plan. Agents build, each in its own git worktree. Another AI model reviews, read-only, and fixes go back to the agents. You approve the merge as a GitHub pull request.">
+</picture>
 
-Every change picks a lane, then a track ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)):
+## What you get
 
-- **Experiment lane:** `exp/*` branches or `experiments/`; no gates or PR until the code is promoted into shared code.
-- **Small track** (≤ 3 files, no interface, data-model or architecture change, not correctness-core): plan → OK → build → one review pass (agy PRO → Codex xhigh).
-- **Medium track** (more than 3 files, no interface, data-model or architecture change, not correctness-core): draft plan → grilling → Codex plan check → OK → build → one review pass (agy PRO → Codex xhigh).
-- **Feature track** (interface, data-model or architecture change, or correctness-core code): one agy PRO design call → grilling + ADR → the resumed agy PRO conversation audits the grilling and critiques the plan while Codex checks the plan against the code → plan approval → build → one review pass (agy PRO → Codex xhigh), plus CodeRabbit last for correctness-core → final diff approval.
+- **Agents that don't collide.** Each worker gets its own [git worktree](https://git-scm.com/docs/git-worktree) (a separate folder for the same repo) and its own branch.
+- **A second opinion.** A different AI model reviews the diff, read-only, before you approve it.
+- **Long tasks that keep going.** When a worker's context gets too full, a fresh worker takes over from a written note.
+- **A privacy switch per repo.** Mark a repo as closed and `orch review` refuses to send it to outside reviewers.
+- **One place to look.** A local task list and a live terminal dashboard show what your agents are doing.
 
-When a Small or Medium change also meets a Feature criterion, the stricter track (Feature) wins.
+## How it works
 
-Every change lands through a GitHub PR after approval.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img src="docs/images/architecture-light.svg" width="880" alt="You approve the plan with the orchestrator session, a Claude session that plans and hands out work. It uses orch, which starts three workers, each in its own git worktree and branch. Their diffs go to optional read-only reviewers: agy, then Codex, with Cursor only if Codex is out, and CodeRabbit last on high-risk changes. Findings go back to orch for fixes. orch opens a GitHub pull request and you approve the merge. orch keeps a task ledger, which orch hud shows live.">
+</picture>
 
-## Tools
+You talk to one Claude Code session, the orchestrator. It plans with you, then uses the `orch` command to start workers, run reviews and open pull requests. You can also type the `orch` commands yourself.
 
-| Command | What it does |
-| --- | --- |
-| `bin/orch` | Multi-repo CLI (`status`, `spawn`, `bg`, `resume`, `diff`, `review`, `merge`, `cleanup`, `hud`): spawns Claude Code workers on isolated git worktrees and branches, runs read-only reviews with Codex (`--reviewer cursor` as a fallback when Codex is unavailable; `--reviewer both` is kept only for compatibility, requires Codex and runs both), tracks tasks in a local ledger, and enforces an absolute token-context budget with handoff to a fresh worker. `orch bg <repo> "<prompt>" [--name T] [--dry-run]` launches a `claude --bg` session in the repo, named `<repo> · <title>` (title from `--name` or a Haiku summary) so it reads clearly in agent view. |
-| `bin/orch-hud` | Textual TUI dashboard of live workers, subagents, reviewers and local-model runs. |
-| `bin/agentboard` | Live terminal dashboard of token usage and plan limits per agent (Claude Code, Codex, agy, local model). |
-| `bin/ask-local` | Runs a prompt, or a full-screen chat, on a local llama.cpp model from `local-models.json`, so agents and scripts can delegate low-stakes text tasks offline. |
-| `bin/gemini-app` | Drives several chats in the Gemini Mac app through the Accessibility API (`list`, `new`/`ask`/`fill`/`send`/`read`/`status --chat <name>`, `models`), so jobs run in parallel, one chat each. Needs macOS, `swiftc` (Xcode command line tools) and Accessibility trust for the calling terminal. Chats are recorded by sidebar id in `~/.claude/ext-agents/gemini-app/chats.json`; a flock (`ui.lock`) makes callers take turns on the UI. **Visibility rule:** a job has no visible effect on the Mac. Every command needs the Gemini window minimised or the app hidden; otherwise it prints `VISIBLE: Gemini window is on screen; minimise or hide it` and exits 6 (wait and retry). Any change to the front app (to Gemini), hidden, minimised or window count around a write stops the command (exit 2). It never opens, activates, unhides, unminimises, closes or deletes anything, so keep the window open and minimised. Set the model and thinking level by hand (`set-model`/`set-effort` always stop; `models` reads the current one). Exits: 2 STOP, 4 BUSY, 5 EMPTY, 6 VISIBLE. Measurements: [`tools/gemini-app/TEST.md`](tools/gemini-app/TEST.md). Source: `tools/gemini-app/{core,main}.swift`, compiled to `~/.cache/gemini-app` on first use. |
-| `bin/focus` | Stateless tmux pomodoro timer; appends completed focus periods to a daily Markdown note. |
+`orch review` runs agy (Antigravity) first, then Codex. Neither sees the other's answer. Cursor stands in when Codex is unavailable. CodeRabbit comes last, only on high-risk changes, and `orch` doesn't start it for you. All of these tools are optional, but `orch review` needs Codex or Cursor.
 
-`orch` uses tmux and git directly. The other tools are single-file [uv scripts](https://docs.astral.sh/uv/guides/scripts/) with inline dependencies.
+The two approvals are working rules, not locks. `orch` never merges on its own, but it doesn't ask for confirmation either: whoever runs `orch merge` merges. Tell your orchestrator session to wait for your OK.
 
-## Requirements
+### When a worker runs long
 
-- macOS or Linux, with `git` and `tmux`.
-- [`uv`](https://docs.astral.sh/uv/) (runs the scripts and the tests).
-- Agent CLIs, only for the features that use them:
-  - `claude` (Claude Code): workers spawned by `orch spawn`/`resume`, and usage in `agentboard`.
-  - `codex`: `orch review` (read-only reviewer) and usage in `agentboard`.
-  - `cursor-agent` (Cursor CLI): optional fallback reviewer for `orch review` when Codex is unavailable.
-  - `agy` (Antigravity): architect and first reviewer (PRO) and researcher (FLASH) calls, and its usage in `agentboard`.
-  - `gh`: opening and merging PRs from `orch merge` (every change lands via a PR).
-- `ask-local` additionally needs `llama-server` (llama.cpp) and local GGUF models.
-- `bin/focus` needs `osascript` and `spotify_player`, so it is macOS-only as written. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to the directory for daily notes.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/handoff-dark.svg">
+  <img src="docs/images/handoff-light.svg" width="880" alt="A worker's context fills up, passes 200k tokens, and is stopped at 300k. A handoff note holds the brief, commits, a diff summary and the recent log. A fresh worker starts from the note and carries on in the same worktree and branch, with unfinished edits kept. After at most 3 fresh workers in a row, the task pauses for you.">
+</picture>
 
-## Setup
+Long sessions re-read a lot of text, which uses up tokens. So `orch` stops a worker at 300k tokens (the dashboard turns gold at 200k), writes a handoff note and starts a fresh worker in the same folder. After 3 fresh workers in a row, the task pauses until you resume it. You can change these numbers in `repos.json`.
+
+### When a repo is private
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/privacy-dark.svg">
+  <img src="docs/images/privacy-light.svg" width="880" alt="Repo A is marked external_agents false: orch review refuses it and nothing is sent to any reviewer. Repo B is marked external_agents true: permission is checked at the start, again before agy, and again before Codex. If it changes to false mid-review, the next reviewer does not start.">
+</picture>
+
+Set `"external_agents": false` on a repo and `orch review` stops before anything is sent. For an allowed repo, it checks again right before each reviewer starts. A broken repo list or an unknown repo also means no. **For now, a repo with no `external_agents` setting counts as yes**, so set it on every repo.
+
+## Quick start
+
+You need the first four items under [Requirements](#requirements). Run `claude` once and sign in first.
+
+**1. Get the code.** Copy this repo's URL from the green **Code** button and use it in place of `REPO_URL`.
 
 ```bash
+git clone REPO_URL orchestrator
+cd orchestrator
 cp repos.example.json repos.json   # list the repos the orchestrator manages
 bin/orch --help
 ```
 
-`repos.json` and `state/` are machine-local and git-ignored.
+**2. Add a repo.** Edit the `demo` entry in `repos.json`. Write the full path: `~` doesn't work here yet.
+
+```json
+"demo": {
+  "name": "demo-project",
+  "path": "/full/path/to/demo-project",
+  "github": "your-user/demo-project",
+  "default_branch": "main",
+  "test_cmd": "pytest -q",
+  "external_agents": false
+}
+```
+
+**3. Start a worker.** Read [Safety and cost](#safety-and-cost) first. `spawn` waits until the worker is done.
+
+```bash
+bin/orch status
+bin/orch spawn demo say-hello --brief "Add hello.txt with one friendly line, then commit it."
+bin/orch diff demo-say-hello --full
+```
+
+To watch it work, run `bin/orch hud` in a second terminal.
+
+**4. Ask for changes.**
+
+```bash
+bin/orch resume demo-say-hello --feedback "Make the line shorter."
+```
+
+**5. Review it and open a pull request.** The review needs Codex and `"external_agents": true`. The pull request needs `gh` and a GitHub `origin` remote.
+
+```bash
+bin/orch review demo-say-hello
+bin/orch merge demo-say-hello --open   # opens the PR and stops there
+```
+
+Without `--open`, `orch merge` opens the PR **and merges it**.
+
+**Don't want it?** This deletes the task's worktree and branch, including unsaved work:
+
+```bash
+bin/orch cleanup demo-say-hello
+```
+
+`repos.json` and `state/` (the task list, logs and handoff notes) stay on your machine and are git-ignored.
+
+## Safety and cost
+
+- **Workers run with permission prompts off.** They can run commands, edit files and use the network as you, without asking. Only give them code and briefs you trust.
+- **The blocked commands are not a sandbox.** `orch` blocks `git push`, `gh pr create`, `gh pr merge` and `kaggle` in workers. That stops simple mistakes. It does not stop a script that does the same thing.
+- **A worktree is not a wall.** It keeps changes apart. It doesn't stop a worker from reading or changing other files on your Mac.
+- **The privacy switch covers `orch review` only.** Workers are Claude Code sessions, so what they read still goes to Claude. `orch merge` still pushes the branch to GitHub.
+- **Reviewers see more than the diff.** They also get the task brief and commit titles, and Codex and Cursor can open other files in the worktree.
+- **It uses your own accounts.** Every worker, handoff and review counts against your plans or API bills. One `spawn` can use up to four workers in a row: the first, plus three handoffs.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `orch status` | Lists your repos and open tasks (`--all` adds finished ones). |
+| `orch spawn <repo> <name> --brief "..."` | Starts a worker on a new worktree and branch. The task is called `<repo>-<name>`. |
+| `orch bg <repo> "<prompt>"` | Starts a background Claude session (`claude --bg`) in the repo folder itself, named `<repo> · <title>` so it reads clearly in agent view. The title comes from `--name` or a short Haiku summary. `--dry-run` only prints the command. |
+| `orch resume <task> --feedback "..."` | Sends feedback to the worker, or to a fresh one if the old one is over budget. |
+| `orch diff <task>` | Shows the task's commits and changed files (`--full` shows the whole diff). |
+| `orch review <task>` | Runs agy, then Codex. `--reviewer cursor` uses Cursor instead. `--reviewer both` is kept for compatibility: it needs Codex and runs both. |
+| `orch merge <task>` | Pushes the branch, opens a PR and merges it (`--open` stops after opening). |
+| `orch cleanup <task>` | Deletes the worktree and branch of a task you don't want. |
+| `orch hud` | Opens the live dashboard (`bin/orch-hud`) of workers, subagents, reviewers and local-model runs. |
+
+`orch` is `bin/orch`. The repo also has these tools:
+
+| Tool | What it does |
+| --- | --- |
+| `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy and the local model. |
+| `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. |
+| `bin/ask-local` | Sends a prompt to a local llama.cpp model from `local-models.json`, or opens a full-screen chat, so agents and scripts can do small text jobs offline. |
+| `bin/gemini-app` | Runs several chats in the Gemini Mac app in parallel. See [docs/gemini-app.md](docs/gemini-app.md). |
+| `bin/focus` | A pomodoro timer for the tmux status bar. Adds finished focus periods to a daily Markdown note. |
+
+`bin/orch` is plain Python and uses git directly. `orch-hud`, `agentboard`, `ask-local` and `focus` are single-file [uv scripts](https://docs.astral.sh/uv/guides/scripts/) that fetch what they need on first run.
+
+## Requirements
+
+macOS only for now.
+
+- `git`
+- Python 3.10 or newer as `python3`. The version that comes with macOS can be too old (3.9 fails).
+- [`uv`](https://docs.astral.sh/uv/), for the dashboard, the other tools and the tests.
+- `claude` (Claude Code), signed in. It runs the workers.
+
+Only if you want the feature:
+
+- `codex`: the main reviewer.
+- `cursor-agent` (Cursor CLI): the stand-in reviewer.
+- `agy` (Antigravity): design and first review (its PRO model) and research (FLASH). `orch review` calls it through a helper, `ext-agent`, that isn't in this repo yet. Without it, `orch` prints a warning and goes on to Codex.
+- `gh`: opens and merges pull requests.
+- `llama-server` (llama.cpp) and local GGUF models: for `ask-local`.
+- `tmux`, `osascript` and `spotify_player`: for `bin/focus` only. Set `FOCUS_NOTES_DIR` (default `~/Notes`) to choose where its daily notes go.
+
+### Coming next
+
+Planned, not built yet. Progress is in [issue #18](../../issues/18).
+
+- `orch setup` and `orch doctor`, to install everything and check it
+- a choice of permission mode for workers
+- Claude as a fallback reviewer
+- `ext-agent` and the owner's rules and skills in this repo
+- support for Herder and T3 Code
+- helper agents
+
+## Lanes and tracks
+
+Bigger changes get more checks. These are the owner's working rules ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)). `orch` doesn't enforce them.
+
+| Lane or track | When | Steps |
+| --- | --- | --- |
+| **Experiment lane** | `exp/*` branches or `experiments/` | No approvals or PR, until the code moves into shared code. |
+| **Small track** | 3 files or fewer | Plan → your OK → build → review |
+| **Medium track** | More than 3 files | Draft plan → grilling → Codex checks the plan → your OK → build → review |
+| **Feature track** | Changes an interface, the data model or the architecture, or touches high-risk code | agy design → grilling and a decision record → agy checks the grilling and the plan while Codex checks the plan against the code → your OK → build → review → your OK on the final diff |
+
+- **Review** is one pass: agy (PRO), then Codex (extra-high effort). High-risk code also gets CodeRabbit at the end.
+- **Grilling** means the orchestrator asks you questions, one at a time, until the plan is clear.
+- **High-risk code** ("correctness-core" in the docs) is code whose bugs quietly give wrong results, such as metrics, data splits and scoring.
+- If a Small or Medium change also fits Feature, it is Feature.
+- Outside the experiment lane, every change lands through a GitHub PR after approval.
 
 ## Design
 
-Decisions are recorded as ADRs in [`docs/adr/`](docs/adr/) (read-only reviewer harnesses, the HUD, context-budget handoff, focus timer, local LLM agent, and more). ADR 0009 is the current workspace decision (tmux + `orch`), ADR 0014 sets the agent roles and ADR 0015 the build policy; ADRs 0007 and 0008 were tried and superseded. Harness ideas wait in [`docs/harness-backlog.md`](docs/harness-backlog.md) for the next 2-weekly batch. Domain terms are in [`GLOSSARY.md`](GLOSSARY.md).
+The reasons behind the design are in short decision records (ADRs) in [`docs/adr/`](docs/adr/). They cover the read-only reviewers, the dashboard, handoffs, the focus timer, the local model and more. Good ones to start with:
+
+- [ADR 0009](docs/adr/0009-return-to-tmux-orch.md): the current workspace (tmux and `orch`). ADRs [0007](docs/adr/0007-t3-code-native-orchestration.md) and [0008](docs/adr/0008-herder-orchestration.md) were tried and replaced.
+- [ADR 0010](docs/adr/0010-absolute-token-context-budget.md): the token budget.
+- [ADR 0014](docs/adr/0014-claude-orchestrates-agy-architects.md) and [ADR 0016](docs/adr/0016-agy-first-check-before-codex.md): which agent does what, and why agy reviews first.
+- [ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md): the build policy.
+- [ADR 0018](docs/adr/0018-publish-the-complete-harness.md): the plan for publishing the full setup.
+
+Terms are explained in [`GLOSSARY.md`](GLOSSARY.md). Ideas for the setup wait in [`docs/harness-backlog.md`](docs/harness-backlog.md) for the next batch, at most one every two weeks.
 
 ## Tests
 
 ```bash
 uv run --with pytest --with rich --with textual pytest -q tests
 ```
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
