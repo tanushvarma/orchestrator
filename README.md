@@ -19,12 +19,12 @@ orchestrator runs several AI coding agents across your repos from one terminal o
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
-  <img src="docs/images/architecture-light.svg" width="880" alt="You approve the plan with the orchestrator session, a Claude session that plans and hands out work. It uses orch, which starts three workers, each in its own git worktree and branch. Their diffs go to optional read-only reviewers: agy, then Codex, with Cursor only if Codex is out, and CodeRabbit last on high-risk changes. Findings go back to orch for fixes. orch opens a GitHub pull request and you approve the merge. orch keeps a task ledger, which orch hud shows live.">
+  <img src="docs/images/architecture-light.svg" width="880" alt="You approve the plan with the orchestrator session, a Claude session that plans and hands out work. It uses orch, which starts three workers, each in its own git worktree and branch. Their diffs go to optional read-only reviewers: agy, then Codex, and CodeRabbit last on high-risk changes. If you have no Codex, you can choose Cursor with --reviewer cursor. Findings go back to orch for fixes. orch opens a GitHub pull request and you approve the merge. orch keeps a task ledger, which orch hud shows live.">
 </picture>
 
 You talk to one Claude Code session, the orchestrator. It plans with you, then uses the `orch` command to start workers, run reviews and open pull requests. You can also type the `orch` commands yourself.
 
-`orch review` runs agy (Antigravity) first, then Codex. Neither sees the other's answer. Cursor stands in when Codex is unavailable. CodeRabbit comes last, only on high-risk changes, and `orch` doesn't start it for you. All of these tools are optional, but `orch review` needs Codex or Cursor.
+`orch review` runs agy (Antigravity) first, then Codex. Neither sees the other's answer. If you have no Codex, `orch review` stops; run it with `--reviewer cursor` to use Cursor instead. CodeRabbit comes last, only on high-risk changes, and `orch` doesn't start it for you. All of these tools are optional, but `orch review` needs Codex or Cursor.
 
 The two approvals are working rules, not locks. `orch` never merges on its own, but it doesn't ask for confirmation either: whoever runs `orch merge` merges. Tell your orchestrator session to wait for your OK.
 
@@ -72,7 +72,7 @@ bin/orch --help
 }
 ```
 
-**3. Start a worker.** Read [Safety and cost](#safety-and-cost) first. `spawn` waits until the worker is done.
+**3. Start a worker.** Read [Safety and cost](#safety-and-cost) first. `spawn` waits until the worker is done. It also adds `.worktrees/` to your repo's `.git/info/exclude`, so git ignores the worker folders.
 
 ```bash
 bin/orch status
@@ -88,14 +88,14 @@ To watch it work, run `bin/orch hud` in a second terminal.
 bin/orch resume demo-say-hello --feedback "Make the line shorter."
 ```
 
-**5. Review it and open a pull request.** The review needs Codex and `"external_agents": true`. The pull request needs `gh` and a GitHub `origin` remote.
+**5. Review it and open a pull request.** First change `"external_agents"` to `true` in `repos.json`, or the review is refused. That lets `orch review` send this repo's code to the outside reviewers you have installed. The review needs Codex, or Cursor if you add `--reviewer cursor`. The pull request needs `gh` and a GitHub `origin` remote.
 
 ```bash
 bin/orch review demo-say-hello
 bin/orch merge demo-say-hello --open   # opens the PR and stops there
 ```
 
-Without `--open`, `orch merge` opens the PR **and merges it**.
+Without `--open`, `orch merge` opens the PR **and merges it**. Then it deletes the branch on GitHub, the worktree and your local branch.
 
 **Don't want it?** This deletes the task's worktree and branch, including unsaved work:
 
@@ -111,7 +111,7 @@ bin/orch cleanup demo-say-hello
 - **The blocked commands are not a sandbox.** `orch` blocks `git push`, `gh pr create`, `gh pr merge` and `kaggle` in workers. That stops simple mistakes. It does not stop a script that does the same thing.
 - **A worktree is not a wall.** It keeps changes apart. It doesn't stop a worker from reading or changing other files on your Mac.
 - **The privacy switch covers `orch review` only.** Workers are Claude Code sessions, so what they read still goes to Claude. `orch merge` still pushes the branch to GitHub.
-- **Reviewers see more than the diff.** They also get the task brief and commit titles, and Codex and Cursor can open other files in the worktree.
+- **Reviewers see more than the diff.** They also get the task brief and commit titles. Codex and Cursor can open other files in the worktree, and may be able to read other files on your Mac too. Read-only stops them from changing files, not from reading them.
 - **It uses your own accounts.** Every worker, handoff and review counts against your plans or API bills. One `spawn` can use up to four workers in a row: the first, plus three handoffs.
 
 ## Commands
@@ -124,7 +124,7 @@ bin/orch cleanup demo-say-hello
 | `orch resume <task> --feedback "..."` | Sends feedback to the worker, or to a fresh one if the old one is over budget. |
 | `orch diff <task>` | Shows the task's commits and changed files (`--full` shows the whole diff). |
 | `orch review <task>` | Runs agy, then Codex. `--reviewer cursor` uses Cursor instead. `--reviewer both` is kept for compatibility: it needs Codex and runs both. |
-| `orch merge <task>` | Pushes the branch, opens a PR and merges it (`--open` stops after opening). |
+| `orch merge <task>` | Pushes the branch, opens a PR and merges it, then deletes the GitHub branch, the worktree and the local branch. `--open` stops after opening the PR and deletes nothing. |
 | `orch cleanup <task>` | Deletes the worktree and branch of a task you don't want. |
 | `orch hud` | Opens the live dashboard (`bin/orch-hud`) of workers, subagents, reviewers and local-model runs. |
 
@@ -133,7 +133,7 @@ bin/orch cleanup demo-say-hello
 | Tool | What it does |
 | --- | --- |
 | `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy and the local model. |
-| `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. |
+| `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. The 300k message points to `~/.claude/skills/handoff/SKILL.md`, which isn't in this repo yet. |
 | `bin/ask-local` | Sends a prompt to a local llama.cpp model from `local-models.json`, or opens a full-screen chat, so agents and scripts can do small text jobs offline. |
 | `bin/gemini-app` | Runs several chats in the Gemini Mac app in parallel. See [docs/gemini-app.md](docs/gemini-app.md). |
 | `bin/focus` | A pomodoro timer for the tmux status bar. Adds finished focus periods to a daily Markdown note. |
@@ -152,7 +152,7 @@ macOS only for now.
 Only if you want the feature:
 
 - `codex`: the main reviewer.
-- `cursor-agent` (Cursor CLI): the stand-in reviewer.
+- `cursor-agent` (Cursor CLI): the reviewer to use if you have no Codex, with `--reviewer cursor`.
 - `agy` (Antigravity): design and first review (its PRO model) and research (FLASH). `orch review` calls it through a helper, `ext-agent`, that isn't in this repo yet. Without it, `orch` prints a warning and goes on to Codex.
 - `gh`: opens and merges pull requests.
 - `llama-server` (llama.cpp) and local GGUF models: for `ask-local`.
