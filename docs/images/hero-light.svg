@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-labelledby="title desc">
+  <title id="title">You approve the plan and the merge; agents work in between</title>
+  <desc id="desc">Four steps from left to right. You approve the plan. Agents build, each in its own git worktree. Another AI reviews. You approve the merge. Fixes go back from review to build. The two approval steps are solid blocks.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 19px; fill: #12292f; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .h { font-size: 28px; font-weight: 700; }
+    .t { font-size: 23px; font-weight: 700; }
+    .soft { fill: #40585f; }
+    .mid { text-anchor: middle; }
+    .bg { fill: #f4f8f8; stroke: #c3d3d6; }
+    .card { fill: #ffffff; stroke: #4f6f78; stroke-width: 1.5; }
+    .work { fill: #dcf0ec; stroke: #0b6b63; stroke-width: 2; }
+    .rev { fill: #ece6f8; stroke: #5b3c9c; stroke-width: 2; }
+    .no { fill: #fbe5e2; stroke: #b3261e; stroke-width: 2; }
+    .you { fill: #ad4308; }
+    .on { fill: #ffffff; }
+    .dash { stroke-dasharray: 7 5; }
+    .open { fill: none; }
+    .ln { fill: none; stroke: #4f6f78; stroke-width: 2.5; }
+    .iw { fill: none; stroke: #0b6b63; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .ir { fill: none; stroke: #5b3c9c; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .io { fill: none; stroke: #ffffff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .in { fill: none; stroke: #b3261e; stroke-width: 4; stroke-linecap: round; }
+    .fw { fill: #0b6b63; }
+    .fwarn { fill: #d9a514; }
+    .fno { fill: #b3261e; }
+    .head { fill: #4f6f78; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="head" d="M0 0 10 5 0 10z"/></marker>
+  </defs>
+  <rect class="bg" x=".5" y=".5" width="879" height="429" rx="18"/>
+  <text class="h mid" x="440" y="52">You approve. Agents do the work in between.</text>
+
+  <!-- 1: you approve the plan -->
+  <rect class="you" x="24" y="80" width="184" height="270" rx="16"/>
+  <path class="io" d="M92 106h48v64H92zM104 124h24M104 138h14M108 154l8 8 16-18"/>
+  <text class="t on mid" x="116" y="218">You approve</text>
+  <text class="t on mid" x="116" y="248">the plan</text>
+  <text class="on mid" x="116" y="290">before any code</text>
+
+  <!-- 2: agents build -->
+  <rect class="work" x="240" y="92" width="184" height="246" rx="16"/>
+  <path class="iw" d="M296 138h72M296 138c16 0 12-26 30-26h42M296 138c16 0 12 26 30 26h42"/>
+  <g class="fw"><circle cx="294" cy="138" r="8"/><circle cx="370" cy="112" r="8"/><circle cx="370" cy="138" r="8"/><circle cx="370" cy="164" r="8"/></g>
+  <text class="t mid" x="332" y="218">Agents build</text>
+  <text class="mid soft" x="332" y="260">each in its own</text>
+  <text class="mid soft" x="332" y="286">git worktree</text>
+
+  <!-- 3: another AI reviews -->
+  <rect class="rev" x="456" y="92" width="184" height="246" rx="16"/>
+  <circle class="ir" cx="542" cy="132" r="24"/>
+  <path class="ir" d="M560 150l20 20M532 126h20M532 138h12"/>
+  <text class="t mid" x="548" y="218">Another AI</text>
+  <text class="t mid" x="548" y="248">reviews</text>
+  <text class="mid soft" x="548" y="290">a different model,</text>
+  <text class="mid soft" x="548" y="316">read-only</text>
+
+  <!-- 4: you approve the merge -->
+  <rect class="you" x="672" y="80" width="184" height="270" rx="16"/>
+  <path class="io" d="M738 118v40M738 118c0 22 36 8 44 30M756 166l10 10 22-22"/>
+  <g class="on"><circle cx="738" cy="114" r="8"/><circle cx="738" cy="164" r="8"/></g>
+  <text class="t on mid" x="764" y="218">You approve</text>
+  <text class="t on mid" x="764" y="248">the merge</text>
+  <text class="on mid" x="764" y="290">as a GitHub PR</text>
+
+  <path class="ln" marker-end="url(#a)" d="M210 215h27"/>
+  <path class="ln" marker-end="url(#a)" d="M426 215h27"/>
+  <path class="ln" marker-end="url(#a)" d="M642 215h27"/>
+  <path class="ln" marker-end="url(#a)" d="M548 340v30q0 12-12 12H344q-12 0-12-12v-28"/>
+  <text class="mid" x="440" y="410">fixes go back</text>
+</svg>

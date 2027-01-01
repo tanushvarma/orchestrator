@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 912" width="880" height="912" role="img" aria-labelledby="title desc">
+  <title id="title">How the parts fit together</title>
+  <desc id="desc">You approve the plan with the orchestrator session. It uses orch, which starts workers, each in its own git worktree and branch. Diffs go to optional read-only reviewers: agy first, then Codex, and CodeRabbit last on high-risk changes. If you have no Codex, you can choose Cursor with --reviewer cursor. Findings go back for fixes. orch opens a GitHub pull request, and you approve the merge. orch records tasks in a ledger, which orch hud shows live.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; font-size: 19px; fill: #e8f2f3; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .h { font-size: 28px; font-weight: 700; }
+    .t { font-size: 23px; font-weight: 700; }
+    .soft { fill: #b0c5ca; }
+    .mid { text-anchor: middle; }
+    .bg { fill: #101c21; stroke: #34505a; }
+    .card { fill: #182a31; stroke: #86a5ae; stroke-width: 1.5; }
+    .work { fill: #143a38; stroke: #5fd6c6; stroke-width: 2; }
+    .rev { fill: #2b2445; stroke: #c3adff; stroke-width: 2; }
+    .no { fill: #43201d; stroke: #ff9a8f; stroke-width: 2; }
+    .you { fill: #ffb45c; }
+    .on { fill: #2a1500; }
+    .dash { stroke-dasharray: 7 5; }
+    .open { fill: none; }
+    .ln { fill: none; stroke: #86a5ae; stroke-width: 2.5; }
+    .iw { fill: none; stroke: #5fd6c6; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .ir { fill: none; stroke: #c3adff; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .io { fill: none; stroke: #2a1500; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+    .in { fill: none; stroke: #ff9a8f; stroke-width: 4; stroke-linecap: round; }
+    .fw { fill: #5fd6c6; }
+    .fwarn { fill: #e8c04a; }
+    .fno { fill: #ff9a8f; }
+    .head { fill: #86a5ae; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="head" d="M0 0 10 5 0 10z"/></marker>
+  </defs>
+  <rect class="bg" x=".5" y=".5" width="879" height="911" rx="18"/>
+  <text class="h" x="28" y="48">How the parts fit together</text>
+
+  <rect class="you" x="28" y="76" width="160" height="92" rx="14"/>
+  <circle class="on" cx="68" cy="108" r="11"/><path class="on" d="M48 144c0-28 40-28 40 0z"/>
+  <text class="t on" x="106" y="130">You</text>
+  <path class="ln" marker-start="url(#a)" marker-end="url(#a)" d="M192 122h144"/>
+  <text class="mid" x="264" y="108">approve</text>
+  <text class="mid" x="264" y="148">the plan</text>
+  <rect class="card" x="340" y="76" width="512" height="92" rx="14"/>
+  <text class="t mid" x="596" y="114">Orchestrator session</text>
+  <text class="mid soft" x="596" y="144">a Claude session that plans and hands out work</text>
+
+  <path class="ln" marker-end="url(#a)" d="M480 170v43"/>
+  <rect class="card" x="28" y="216" width="592" height="70" rx="14"/>
+  <text class="t mono" x="50" y="259">orch</text>
+  <text class="soft" x="128" y="258">starts workers, runs reviews, opens the PR</text>
+
+  <path class="ln" marker-start="url(#a)" marker-end="url(#a)" d="M623 236h54"/>
+  <rect class="card" x="680" y="216" width="172" height="70" rx="14"/>
+  <text class="t mid" x="766" y="259">Task ledger</text>
+  <path class="ln" marker-end="url(#a)" d="M766 288v45"/>
+  <rect class="card" x="680" y="336" width="172" height="84" rx="14"/>
+  <text class="t mono mid" x="766" y="372">orch hud</text>
+  <text class="mid soft" x="766" y="402">live view</text>
+
+  <rect class="work dash" x="28" y="336" width="184" height="118" rx="12"/>
+  <text class="t mid" x="120" y="374">Worker 1</text>
+  <text class="mid soft" x="120" y="406">own git worktree</text>
+  <text class="mid soft" x="120" y="432">own branch</text>
+  <path class="ln" marker-end="url(#a)" d="M120 288v45"/>
+  <path class="ln" marker-end="url(#a)" d="M120 456v51"/>
+  <rect class="work dash" x="232" y="336" width="184" height="118" rx="12"/>
+  <text class="t mid" x="324" y="374">Worker 2</text>
+  <text class="mid soft" x="324" y="406">own git worktree</text>
+  <text class="mid soft" x="324" y="432">own branch</text>
+  <path class="ln" marker-end="url(#a)" d="M324 288v45"/>
+  <path class="ln" marker-end="url(#a)" d="M324 456v51"/>
+  <rect class="work dash" x="436" y="336" width="184" height="118" rx="12"/>
+  <text class="t mid" x="528" y="374">Worker 3</text>
+  <text class="mid soft" x="528" y="406">own git worktree</text>
+  <text class="mid soft" x="528" y="432">own branch</text>
+  <path class="ln" marker-end="url(#a)" d="M528 288v45"/>
+  <path class="ln" marker-end="url(#a)" d="M528 456v51"/>
+
+  <text x="130" y="488">diff</text><text x="334" y="488">diff</text><text x="538" y="488">diff</text>
+  <path class="ln" marker-end="url(#a)" d="M650 508V282q0-12-12-12h-15"/>
+  <text x="664" y="462">findings go back</text>
+  <text x="664" y="487">for fixes</text>
+
+  <rect class="rev dash" x="28" y="510" width="824" height="244" rx="16"/>
+  <text class="t" x="50" y="548">Read-only reviewers</text>
+  <text class="soft" x="284" y="548">optional tools, use the ones you have</text>
+  <rect class="card" x="50" y="572" width="232" height="76" rx="12"/>
+  <text class="t mid" x="166" y="604">1. agy</text><text class="mid soft" x="166" y="632">first look</text>
+  <path class="ln" marker-end="url(#a)" d="M284 610h39"/>
+  <rect class="card" x="326" y="572" width="232" height="76" rx="12"/>
+  <text class="t mid" x="442" y="604">2. Codex</text><text class="mid soft" x="442" y="632">main review</text>
+  <path class="ln" marker-end="url(#a)" d="M560 610h35"/>
+  <rect class="card" x="598" y="572" width="232" height="76" rx="12"/>
+  <text class="t mid" x="714" y="604">3. CodeRabbit</text><text class="mid soft" x="714" y="632">high-risk changes only</text>
+  <path class="ln dash" d="M442 650v24"/>
+  <rect class="card dash" x="326" y="676" width="232" height="62" rx="12"/>
+  <text class="t mid" x="442" y="702">Cursor</text><text class="mono mid soft" x="442" y="727">--reviewer cursor</text>
+  <text text-anchor="end" x="312" y="713">If you have no Codex:</text>
+
+  <path class="ln" marker-end="url(#a)" d="M214 756v47"/>
+  <rect class="card" x="28" y="806" width="372" height="78" rx="14"/>
+  <text class="t mid" x="214" y="838">GitHub pull request</text>
+  <text class="mid soft" x="214" y="866">opened by orch</text>
+  <path class="ln" marker-end="url(#a)" d="M498 845h-95"/>
+  <rect class="you" x="500" y="806" width="352" height="78" rx="14"/>
+  <path class="io" d="M528 846l12 12 24-27"/>
+  <text class="t on" x="584" y="853">You approve the merge</text>
+</svg>
