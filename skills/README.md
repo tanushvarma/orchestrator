@@ -15,7 +15,7 @@ They refer to each other, and to the vendor skills, by their installed place, `~
 
 ## Credits
 
-Two of these began as skills from [mattpocock/skills](https://github.com/mattpocock/skills) and still hold some of its text. That text is under the [MIT licence](vendor/LICENSE-mattpocock-skills) of that repo, not the one in the repo root.
+Two of these began as skills from [mattpocock/skills](https://github.com/mattpocock/skills) and still hold some of its text. That text is under that repo's MIT licence, not the one in the repo root. Each folder carries the notice, so it can be copied on its own: [grill-with-docs](grill-with-docs/LICENSE-mattpocock-skills), [handoff](handoff/LICENSE-mattpocock-skills).
 
 | Skill | Upstream path | Upstream commit | Changes |
 | --- | --- | --- | --- |
