@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""heavy-slot: run a heavy command only when one of N machine-wide slots is free.
+
+Usage: heavy-slot [-n N] -- cmd args...   (default N=2, or $HEAVY_SLOTS)
+
+The command runs at low priority (nice 10), and its exit code is passed on. Ctrl-C, TERM and HUP stop
+the command and everything it started, then free the slot. What is still running $HEAVY_SLOT_GRACE
+seconds later (default 10), or at a second signal, is killed.
+
+A slot is the folder $TMPDIR/heavy-slots/<number>. `pid` in it names the heavy-slot process that holds
+it, and `cmd` the command, so a slot whose heavy-slot was killed stays taken while the command runs.
+Every look at the slots happens under one lock (`.lock`), which the system frees if its holder dies.
+
+An older shell version uses the same folders but not the lock. It respects any slot with a live pid.
+It can still delete a slot it saw as dead a moment ago, so a new slot is checked again before use.
+"""
+# Works with the python3 that comes with macOS (3.9).
+
+import contextlib
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+POLL_S = 1.0
+SETTLE_S = 0.5  # how long an older copy gets to finish deleting a slot it saw as dead
+NO_PID_S = 10.0  # a slot without a pid is being made right now, or its maker died
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class Stopped(Exception):
+    """A signal arrived while this process was waiting for something."""
+
+
+class Signals:
+    """Collects signals. They interrupt only code inside `waiting()`, so no slot is left half made."""
+
+    def __init__(self):
+        self.seen = []
+        self._waiting = False
+        for signum in SIGNALS:
+            if signal.getsignal(signum) is not signal.SIG_IGN:  # nohup, or a background job
+                signal.signal(signum, self._handle)
+
+    def _handle(self, signum, _frame):
+        self.seen.append(signum)
+        if self._waiting:
+            self._waiting = False
+            raise Stopped
+
+    @contextlib.contextmanager
+    def waiting(self, already_seen=0):
+        """Raise Stopped as soon as more than `already_seen` signals have arrived."""
+        try:
+            self._waiting = True
+            if len(self.seen) > already_seen:
+                raise Stopped
+            yield
+        finally:
+            self._waiting = False
+
+
+def read_pid(slot, name):
+    """The process id in a slot's file; None if it is missing or not a process id."""
+    try:
+        with open(os.path.join(slot, name), encoding="ascii") as f:
+            pid = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return pid if 0 < pid < 2**31 else None
+
+
+def write_pid(slot, name, pid):
+    """Write in one step: an older copy reads `pid` without the lock."""
+    path = os.path.join(slot, name)
+    with open(path + ".new", "w", encoding="ascii") as f:
+        f.write(f"{pid}\n")
+    os.replace(path + ".new", path)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's process
+        pass
+    return True
+
+
+class Slots:
+    def __init__(self, count):
+        self.folder = os.path.join(os.environ.get("TMPDIR") or "/tmp", "heavy-slots")
+        self.count = count
+
+    @contextlib.contextmanager
+    def _lock(self):
+        os.makedirs(self.folder, exist_ok=True)
+        with open(os.path.join(self.folder, ".lock"), "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def take(self):
+        """The folder of a slot that is now ours, or None if all are busy."""
+        with self._lock():
+            for number in range(1, self.count + 1):
+                slot = os.path.join(self.folder, str(number))
+                try:
+                    os.mkdir(slot)
+                except FileExistsError:
+                    if not self._abandoned(slot):
+                        continue
+                # An abandoned slot is taken over in place: an older copy can't get in between.
+                try:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(os.path.join(slot, "cmd"))
+                    write_pid(slot, "pid", os.getpid())
+                except OSError:  # an older copy has just deleted it
+                    continue
+                return slot
+        return None
+
+    @staticmethod
+    def _abandoned(slot):
+        pid = read_pid(slot, "pid")
+        if pid is None:
+            try:
+                return time.time() - os.stat(slot).st_mtime > NO_PID_S
+            except OSError:
+                return False  # just freed: the next look will get it
+        if alive(pid):
+            return False
+        command = read_pid(slot, "cmd")
+        if command is None or not alive(command):
+            return True
+        with contextlib.suppress(OSError):
+            write_pid(slot, "pid", command)  # so that an older copy respects it too
+        return False
+
+    @staticmethod
+    def is_ours(slot):
+        return read_pid(slot, "pid") == os.getpid()
+
+    def free(self, slot):
+        with self._lock():
+            if self.is_ours(slot):
+                shutil.rmtree(slot, ignore_errors=True)
+
+
+def process_tree(*roots):
+    """{pid: start time} of `roots` and everything below them. Without a working ps, just the roots."""
+    try:
+        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,lstart="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    except OSError:
+        listing = b""
+    rows = [line.split(None, 2) for line in listing.decode("ascii", "replace").splitlines()]
+    started = {int(pid): start for pid, _, start in rows}
+    children = {}
+    for pid, parent, _ in rows:
+        children.setdefault(int(parent), []).append(int(pid))
+    tree, todo = {}, list(roots)
+    while todo:
+        pid = todo.pop()
+        if pid not in tree:
+            tree[pid] = started.get(pid)
+            todo.extend(children.get(pid, ()))
+    return tree
+
+
+def send(pids, signum):
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signum)
+
+
+def sent_by_terminal(signum):
+    """True if this was most likely a Ctrl-C, which the terminal has also sent to the command."""
+    if signum != signal.SIGINT:
+        return False
+    try:
+        tty = os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY)
+    except OSError:
+        return False
+    try:
+        return os.tcgetpgrp(tty) == os.getpgrp()
+    except OSError:
+        return False
+    finally:
+        os.close(tty)
+
+
+def stop(proc, signals, grace):
+    """Stop the command and everything it started. Returns when all of it is gone."""
+    signum = signals.seen[0]
+    tree = process_tree(proc.pid)
+    if not sent_by_terminal(signum):  # a second Ctrl-C makes many programs skip their own cleanup
+        send(tree, signum)
+    deadline = time.monotonic() + grace
+    try:
+        with signals.waiting(already_seen=1):
+            while time.monotonic() < deadline:
+                proc.poll()  # a finished child stays in the process table until it is collected
+                if not any(alive(pid) for pid in tree):
+                    break
+                time.sleep(0.05)
+    except Stopped:
+        pass
+    left = [pid for pid in tree if alive(pid)]
+    if left:
+        now = process_tree(*left)  # with what they have started since
+        send([pid for pid in now if pid not in tree or now[pid] == tree[pid]], signal.SIGKILL)  # not a reused id
+    proc.wait()
+
+
+def usage(problem=None):
+    if problem:
+        print(f"heavy-slot: {problem}", file=sys.stderr)
+    print("usage: heavy-slot [-n N] -- cmd...", file=sys.stderr)
+    return 2
+
+
+def positive_int(text):
+    return int(text) if text.isascii() and text.isdigit() and int(text) > 0 else None
+
+
+def main(argv):
+    count, source = os.environ.get("HEAVY_SLOTS") or "2", "HEAVY_SLOTS"
+    if argv[:1] == ["-n"]:
+        count, source, argv = (argv[1:2] or [""])[0], "-n", argv[2:]
+    if argv[:1] == ["--"]:
+        argv = argv[1:]
+    if positive_int(count) is None:
+        return usage(f"{source} must be a whole number above 0, not {count!r}")
+    if not argv:
+        return usage()
+    try:
+        grace = float(os.environ.get("HEAVY_SLOT_GRACE") or 10)
+    except ValueError:
+        return usage("HEAVY_SLOT_GRACE must be a number of seconds")
+
+    slots, signals = Slots(positive_int(count)), Signals()
+    slot = proc = None
+    announced = False
+    try:
+        while True:
+            slot = slots.take()
+            with signals.waiting():
+                if slot:
+                    time.sleep(SETTLE_S)
+                    if slots.is_ours(slot):
+                        break
+                    slot = None
+                elif not announced:
+                    print(f"heavy-slot: all {count} slots busy, waiting...", file=sys.stderr, flush=True)
+                    announced = True
+                time.sleep(POLL_S)
+        if announced:
+            print(f"heavy-slot: got slot {os.path.basename(slot)}", file=sys.stderr, flush=True)
+        proc = subprocess.Popen(["nice", "-n", "10", *argv])
+        with contextlib.suppress(OSError):
+            write_pid(slot, "cmd", proc.pid)
+        with signals.waiting():
+            code = proc.wait()
+        return code if code >= 0 else 128 - code
+    except Stopped:
+        if proc:
+            stop(proc, signals, grace)
+        return 128 + signals.seen[0]
+    except OSError as exc:
+        print(f"heavy-slot: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if slot:
+            slots.free(slot)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

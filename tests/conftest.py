@@ -7,6 +7,8 @@ or changing the real config and state, and from starting a tool that could reach
 
 import fcntl
 import os
+import shutil
+import signal
 import sys
 import tempfile
 from pathlib import Path
@@ -54,7 +56,8 @@ WATCHED = {
     "os.symlink": ((0, None), (1, 2)),
 }
 STARTS = {"subprocess.Popen": (0, 1, 2, 3), "os.exec": (0, 1, None, 2), "os.posix_spawn": (0, 1, None, 2)}
-TOOLS = ("orch", "orch-hud", "ask-local", "agentboard", "focus")
+TOOLS = ("orch", "orch-hud", "ask-local", "agentboard", "focus", "ext-agent", "heavy-slot")
+OUTSIDE_AI = ("agy", "codex", "cursor-agent", "coderabbit")
 
 
 def _inside(path: str, folder: str) -> bool:
@@ -108,6 +111,14 @@ def _check_start(executable, argv, cwd, env) -> None:
         in_home = path == REAL_HOME or (_inside(path, REAL_HOME) and not _inside(path, TEMP))
         if in_home or any(_inside(path, p) for p in PROTECTED):
             raise RuntimeError(f"test started a tool with a real folder in {var}: {argv}")
+    names = {os.path.basename(path) for path in started}
+    if "heavy-slot" in names and os.path.realpath(env.get("TMPDIR") or "/tmp") in (TEMP, os.path.realpath("/tmp")):
+        raise RuntimeError(f"test started heavy-slot on the real slots, without its own TMPDIR: {argv}")
+    if "ext-agent" in names or ("orch" in names and "review" in words):
+        for name in OUTSIDE_AI:
+            found = shutil.which(name, path=env.get("PATH", ""))
+            if found and not _inside(os.path.realpath(found), TEMP):
+                raise RuntimeError(f"test could reach the real {name}: {argv}")
 
 
 def _guard(event: str, args: tuple) -> None:
@@ -118,7 +129,7 @@ def _guard(event: str, args: tuple) -> None:
 
 
 # The caller's own settings could lead back to real files, such as a running focus timer.
-for _name in [k for k in os.environ if k.startswith(("FOCUS_", "GIT_", "ORCH_", "AGENTBOARD_", "LOCAL_LLM_"))]:
+for _name in [k for k in os.environ if k.startswith(("FOCUS_", "GIT_", "ORCH_", "AGENTBOARD_", "LOCAL_LLM_", "EXT_AGENT_", "AGY_", "HEAVY_"))]:
     del os.environ[_name]
 _session = tempfile.TemporaryDirectory(prefix="orch-tests-")
 os.environ.update(
@@ -127,6 +138,8 @@ os.environ.update(
     ORCH_STATE_DIR=f"{_session.name}/state",
 )
 os.mkdir(os.environ["HOME"])
+# In a background job SIGINT is ignored, and every tool a test starts would inherit that.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 sys.addaudithook(_guard)
 
 
