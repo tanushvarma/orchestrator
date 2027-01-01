@@ -21,6 +21,7 @@ from typing import Callable
 
 HUB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HUB_DIR / "lib"))
+import external_agents  # noqa: E402
 import orch_paths  # noqa: E402
 
 PATH_ERROR: str | None = None  # main() refuses to run any command while this is set
@@ -43,9 +44,10 @@ DEFAULT_CONTEXT_BUDGET_TOKENS = 300_000
 DEFAULT_CONTEXT_WARN_TOKENS = 200_000
 
 # agy first-check that runs (blind) before every Codex review (ADR 0016).
-EXT_AGENT_BIN = Path.home() / ".claude" / "bin" / "ext-agent"
+EXT_AGENT_BIN = HUB_DIR / "bin" / "ext-agent"
 AGY_FIRST_CHECK_TIMEOUT_S = 1500
-AGY_FIRST_CHECK_GRACE_S = 60
+AGY_FIRST_CHECK_GRACE_S = 300  # ext-agent also looks up models and quota, up to a minute each
+EXT_AGENT_STOP_S = 30  # for ext-agent to stop agy and remove its temporary worktree
 
 
 def now_iso() -> str:
@@ -721,7 +723,8 @@ def run_claude_worker(
 
 WORKER_ALWAYS_ON_RULES: tuple[str, ...] = (
     "Never push or merge to the default branch; work lands through a PR after approval.",
-    "Run heavy local jobs (training, big test suites, process pools) via `~/.claude/bin/heavy-slot -- <cmd>`.",
+    "Run heavy local jobs (training, big test suites, process pools) via "
+    f"`{shlex.quote(str(HUB_DIR / 'bin' / 'heavy-slot'))} -- <cmd>`.",
     "Never send secrets, credentials, private or proprietary data (including competition/client data and personal details) to external agents.",
 )
 
@@ -1345,103 +1348,6 @@ GIT_REDIRECT_VARS = (
 )
 
 
-def _same_dir(a: Path | None, b: Path | None) -> bool:
-    try:
-        # samefile rather than ==: macOS paths may differ only in letter case.
-        return a is not None and b is not None and os.path.samefile(a, b)
-    except OSError:
-        return False
-
-
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
-    obj: dict = {}
-    for key, value in pairs:
-        if key in obj:  # json would silently keep the last one, so a later "true" could hide a "false"
-            raise ValueError(f"duplicate key {json.dumps(key)}")
-        obj[key] = value
-    return obj
-
-
-def _reject_constant(name: str) -> None:
-    raise ValueError(f"{name} is not a JSON value")
-
-
-def _is_git_root(path: Path) -> bool:
-    """True only for the top folder of a repo or worktree: git also answers from any subfolder."""
-    top = _git_stdout(path, "rev-parse", "--show-toplevel")
-    return bool(top) and _same_dir(path, Path(top))
-
-
-def _is_listed_worktree(repo_path: Path, wt: Path) -> bool:
-    listing = _git_stdout(repo_path, "worktree", "list", "--porcelain") or ""
-    prefix = "worktree "
-    return any(_same_dir(wt, Path(line[len(prefix):])) for line in listing.split("\n") if line.startswith(prefix))
-
-
-def _external_review_refusal(task: dict, wt: Path, first_list: str) -> str | None:
-    """Why this task's repo may not be sent to an external reviewer, or None if it may.
-
-    Anything unknown or unreadable is a refusal, and nothing overrides one. So is a repo list that is
-    not `first_list`, the real path of the one this review started with.
-    """
-    try:
-        repos_file = orch_paths.config_dir() / "repos.json"
-    except orch_paths.PathError as exc:
-        return str(exc)
-    if os.path.realpath(repos_file) != first_list:
-        return f"the repo list is now {repos_file}, not {first_list} as at the start"
-    try:
-        cfg = json.loads(
-            repos_file.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_keys,
-            parse_constant=_reject_constant,
-        )
-    except OSError as exc:
-        return f"cannot read {repos_file} ({exc.strerror or type(exc).__name__})"
-    except (ValueError, RecursionError) as exc:  # ValueError covers bad JSON and bad UTF-8
-        return f"{repos_file} is not valid JSON ({exc})"
-    repos = cfg.get("repos") if isinstance(cfg, dict) else None
-    if not isinstance(repos, dict):
-        return f'{repos_file} has no valid "repos" object'
-
-    # One bad entry makes the whole list untrustworthy: it may be a second alias of this repo.
-    for name, entry in repos.items():
-        path = entry.get("path") if isinstance(entry, dict) else None
-        if not isinstance(path, str) or not path.strip():
-            return f"alias '{name}' has no valid entry with a path in {repos_file}"
-        # A missing key still counts as yes for now; a later PR requires an explicit yes or no.
-        if not isinstance(entry.get("external_agents", True), bool):
-            return f"external_agents must be true or false for alias '{name}', not {json.dumps(entry['external_agents'])}"
-
-    alias = task.get("repo")
-    if not isinstance(alias, str) or alias not in repos:
-        return f"the alias is not registered in {repos_file}"
-    if repos[alias].get("external_agents", True) is False:
-        return "external_agents is false"
-
-    try:
-        orch_paths.expand_repo_paths(cfg)
-    except orch_paths.PathError as exc:
-        return str(exc)
-    # The alias may have been reassigned since the task was spawned: check the worktree itself.
-    repo_path = Path(repos[alias]["path"])
-    if not _is_git_root(repo_path):
-        return "the path registered under this alias is not the root of a git repo"
-    wt_common = _git_common_dir(wt)
-    if not (
-        _is_git_root(wt) and _same_dir(wt_common, _git_common_dir(repo_path)) and _is_listed_worktree(repo_path, wt)
-    ):
-        return "the task's worktree does not belong to the repo registered under this alias"
-
-    # The same repo may be registered twice; a "no" under any alias wins.
-    for other, entry in repos.items():
-        if entry.get("external_agents", True) is False and _same_dir(
-            wt_common, _git_common_dir(Path(entry["path"]))
-        ):
-            return f"the same repo is not open to external agents under alias '{other}'"
-    return None
-
-
 class ReviewRefused(Exception):
     """The repo may not be sent out, so the next reviewer must not start."""
 
@@ -1464,11 +1370,18 @@ class _ReviewGate:
         """Raise ReviewRefused, or record `reviewer` as started."""
         with self._lock:
             if self.refusal is None:
-                self.refusal = _external_review_refusal(self._task, self._wt, self._repos_file)
+                self.refusal = external_agents.task_refusal(self._task.get("repo"), self._wt, self._repos_file)
             if self.refusal is not None:
                 raise ReviewRefused(self.refusal)
             if reviewer:
                 self._started.append(reviewer)
+
+    def refused_by_ext_agent(self, reason: str) -> None:
+        """ext-agent runs the same check itself; its no ends the review too. agy did not get to start."""
+        with self._lock:
+            self._started.remove("agy")
+            self.refusal = reason
+        raise ReviewRefused(reason)
 
     def message(self) -> str:
         ran = f"Already run: {', '.join(self._started)}." if self._started else "Nothing was sent."
@@ -1661,6 +1574,25 @@ def _build_agy_review_prompt(
     )
 
 
+def _run_ext_agent(cmd: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess:
+    """Like subprocess.run, but on a timeout or Ctrl-C ext-agent gets time to clean up before it is killed."""
+    with subprocess.Popen(
+        cmd, cwd=str(cwd), text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=EXT_AGENT_STOP_S)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                proc.kill()
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def _run_agy_first_check(
     task_id: str,
     wt: Path,
@@ -1695,21 +1627,18 @@ def _run_agy_first_check(
         ]
         gate.check("agy")
         try:
-            res = subprocess.run(
-                cmd,
-                cwd=str(wt),
-                text=True,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=AGY_FIRST_CHECK_TIMEOUT_S + AGY_FIRST_CHECK_GRACE_S,
-            )
+            res = _run_ext_agent(cmd, wt, AGY_FIRST_CHECK_TIMEOUT_S + AGY_FIRST_CHECK_GRACE_S)
         except subprocess.TimeoutExpired:
             return None, f"timed out after {AGY_FIRST_CHECK_TIMEOUT_S + AGY_FIRST_CHECK_GRACE_S}s"
         except OSError as exc:
             return None, f"could not start ext-agent: {exc}"
 
+        if res.returncode == 2:
+            for line in (res.stderr or "").splitlines():
+                if line.startswith(external_agents.REFUSAL_PREFIX):
+                    gate.refused_by_ext_agent(line.removeprefix("ext-agent: ").rstrip("."))
         if res.returncode != 0:
-            reason = {2: "usage error or refused", 3: "quota exhausted", 4: "failed or timed out"}.get(
+            reason = {2: "usage error", 3: "quota exhausted", 4: "failed or timed out"}.get(
                 res.returncode, "error"
             )
             detail = (res.stderr or "").strip().splitlines()

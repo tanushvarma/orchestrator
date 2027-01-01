@@ -1,0 +1,343 @@
+#!/bin/zsh
+# Delegate one read-only task to an external agent CLI; save the brief and the answer; print where the answer is.
+# usage: ext-agent <agy|codex|cursor> -j <job> [-n name] [-d dir] [-b base_ref] [-m model] [-e effort] [-r resume_id] [-t secs] "prompt" | -f prompt.md
+#   job: architect | research | review | qa | bughunt | other   (logged; for agy it also picks the model)
+#   agy-first (ADR 0016): every codex call first runs agy on the same job and prompt, blind; agy failures warn and continue.
+#   -d: folder to work on (default: the current one). Its git repo must have "external_agents": true in repos.json (ADR 0018).
+#       Outside any git repo: -d is refused; without -d the agent runs in a new empty folder and sees none of your files.
+#   -b: base for the diff that agy review/bughunt jobs get pasted in (default: origin's HEAD branch).
+#   -t: time limit in seconds (default 1200); 0 means none.
+#   Saved in ~/.claude/ext-agents, or $EXT_AGENT_OUT.
+# exit: 0 answered | 2 usage error, or refused ("ext-agent: refused: ..." on stderr) | 3 out of quota (fall back)
+#       4 failed, timed out, empty, or a program it needs is not installed | 129, 130, 143 stopped by a signal
+emulate zsh
+set -euo pipefail
+umask 077   # everything saved here is for the user only
+zmodload zsh/datetime
+self=${0:A}
+lib=${self:h:h}/lib
+unset -m 'GIT_*' || true   # no variable may point git, here or in the agent, at another repo or config
+
+# ---- Config: the source of truth. Prose (skill, CLAUDE.md, GEMINI.md) points here. ----
+# agy models are <family>-<effort>; agy_latest turns them into the newest version `agy models` lists.
+AGY_ARCH=${AGY_ARCH:-neon-xhigh}                  # agy architect jobs
+AGY_PRO=${AGY_PRO:-neon-xhigh}                    # agy review and bughunt jobs
+AGY_FLASH=${AGY_FLASH:-helium-xhigh}              # agy research, qa and everything else
+AGY_KNOWN=(neon helium carbon hydrogen)           # any other Gemini family is new: warn, never auto-use (cost)
+DIFF_MAX_BYTES=200000                             # diff pasted into agy review/bughunt prompts (agy has no shell)
+DIFF_EXCLUDE=()                                   # files, and everything in folders, with these names; any letter case
+for p in 'data' '.env*' '*credential*' '*secret*'; do
+  [[ $p == data ]] || DIFF_EXCLUDE+=(":(exclude,glob,icase)**/$p")
+  DIFF_EXCLUDE+=(":(exclude,glob,icase)**/$p/**")
+done
+JOBS=(architect research review qa bughunt other)
+BRIEF_SECTIONS=("Goal" "Hard constraints" "ADRs and glossary" "Current design and what we tried" "Decision needed" "Required output")
+BRIEF_TEMPLATE=~/.claude/skills/external-agents/agy-brief.md
+out=${EXT_AGENT_OUT:-~/.claude/ext-agents}; out=${out:a}
+
+die() { print -r -- "ext-agent: $2" >&2; exit $1; }   # die <exit code> <one line>
+
+# Run a command in its own process group: run <secs> <grace> <dir> cmd...   Exit 142 on a timeout.
+# On a timeout, or when this script is stopped, the whole group gets TERM and, after <grace> seconds, KILL.
+# It runs in the background because zsh handles signals only between foreground commands.
+RUN='
+use POSIX ();
+my ($secs, $grace, $dir) = splice @ARGV, 0, 3;
+my ($pid, $why);
+my $stop = sub {
+  my $code = shift;
+  if (!$why) { $why = $code; kill TERM => -$pid if $pid; alarm $grace; }
+  elsif ($code == 142) { kill KILL => -$pid; }
+};
+$SIG{ALRM} = sub { $stop->(142) }; $SIG{INT} = sub { $stop->(130) };
+$SIG{TERM} = sub { $stop->(143) }; $SIG{HUP} = sub { $stop->(129) };
+$pid = fork;
+defined $pid or die "ext-agent: cannot start a process: $!\n";
+if (!$pid) {
+  $SIG{$_} = "DEFAULT" for qw(ALRM INT QUIT TERM HUP);
+  setpgrp 0, 0;
+  if (!chdir $dir) { print STDERR "ext-agent: cannot enter $dir: $!\n"; POSIX::_exit(126); }
+  $ENV{PWD} = $dir; delete $ENV{OLDPWD};
+  { no warnings; exec { $ARGV[0] } @ARGV; }
+  print STDERR "ext-agent: cannot start $ARGV[0]: $!\n"; POSIX::_exit(127);
+}
+setpgrp $pid, $pid;
+kill TERM => -$pid if $why;
+alarm $secs unless $why;
+my $got; do { $got = waitpid $pid, 0 } while $got == -1 && $!{EINTR};
+my $status = $?;
+alarm 0;
+if ($why) {
+  for (1 .. $grace * 10) { last unless kill 0 => -$pid; select undef, undef, undef, 0.1; }
+  kill KILL => -$pid;
+  exit $why;
+}
+exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+'
+child=""
+run() {
+  local rc=0
+  perl -e "$RUN" -- "$@" &
+  child=$!
+  wait $child || rc=$?
+  child=""
+  return $rc
+}
+
+agy_latest() {   # neon-xhigh -> newest gemini-<version>-neon-xhigh, in $model; the last good list covers a failed fetch
+  local list=$out/.agy-models
+  run 60 5 $scratch agy models > $scratch/models 2>/dev/null < /dev/null || true
+  [[ $(<$scratch/models) == *gemini-* ]] && mv -f $scratch/models $list
+  model=$(python3 -I - $list "$1" $AGY_KNOWN <<'PY'
+import re, sys
+path, want, *known = sys.argv[1:]
+try: ids = [l.split("\t")[0].strip() for l in open(path)]
+except OSError: ids = []
+found = [(tuple(map(int, (m[1] or "0").split("."))), m[2], m[3], i) for i in ids
+         if (m := re.fullmatch(r"gemini-(?:(\d+(?:\.\d+)*)-)?([a-z]+)-(low|medium|high|xhigh|max)", i))]
+new = sorted({f[1] for f in found} - set(known))
+if new: print("WARN new Gemini family in agy, not used unless you pick it with -m:", ", ".join(new), file=sys.stderr)
+hits = [f for f in found if f"{f[1]}-{f[2]}" == want]
+if not hits: sys.exit(f"ext-agent: no agy model matches '{want}'; see `agy models`")
+print(max(hits)[3])
+PY
+  ) || exit 4
+}
+
+# The repo list and the decision are in lib/external_agents.py. It prints the refusal itself.
+repos_list="" top="" prefix=""
+check_permission() {
+  local answer rc=0 fields
+  answer=$(python3 -I $lib/external_agents.py "$src" ${repos_list:+"$repos_list"}) || rc=$?
+  (( rc == 2 )) && exit 2
+  (( rc == 0 )) || die 2 "refused: the permission check did not run (exit $rc)"
+  fields=("${(@0)answer}")
+  [[ -z $repos_list || $fields[2] == "$top" ]] || die 2 "refused: $src is no longer in the same repo"
+  repos_list=$fields[1] top=$fields[2] prefix=$fields[3]
+  [[ -n $top || -z $dir_given ]] || die 2 "refused: $src is not in a git repo, so private files in it can't be kept out. Without -d, the agent runs in an empty folder."
+}
+
+prov=${1:-}; (( $# )) && shift
+case $prov in agy|codex|cursor) ;; *) echo "usage: ext-agent <agy|codex|cursor> -j <job> [opts] \"prompt\"" >&2; exit 2;; esac
+mkdir -p $out || exit 4
+name=task model="" effort="" conv="" secs=1200 pfile="" src=$PWD dir_given="" job="" wt="" base_opt="" scratch="" base=""
+t0=$EPOCHSECONDS
+finish() {   # runs on every exit: stop the agent, remove the temporary folders, append one usage line
+  local rc=$?
+  trap '' INT TERM HUP
+  if [[ -n $child ]]; then kill -TERM $child 2>/dev/null || true; wait $child 2>/dev/null || true; fi
+  if [[ -n $wt ]]; then
+    [[ -n $top ]] && { git -C $top worktree remove --force $wt 2>/dev/null || true; }
+    rm -rf $wt
+  fi
+  [[ -n $scratch ]] && rm -rf $scratch
+  print -r -- "$(strftime '%Y-%m-%dT%H:%M:%S' $t0)  $prov   ${model:-default}   ${job:--}   $rc $((EPOCHSECONDS - t0))  $name" >> $out/usage.log
+  [[ $prov == codex ]] && { python3 -I - $out/codex-quota.log $t0 <<'PY' 2>/dev/null || true; }
+import glob, json, os, sys, time
+def find(o):  # newest rate_limits object anywhere in a JSON event
+    if isinstance(o, dict):
+        if "rate_limits" in o and isinstance(o["rate_limits"], dict): return o["rate_limits"]
+        o = list(o.values())
+    if isinstance(o, list):
+        for v in o:
+            r = find(v)
+            if r: return r
+fs = [f for f in glob.glob(os.path.expanduser("~/.codex/sessions/*/*/*/*.jsonl")) if os.path.getmtime(f) >= int(sys.argv[2])]
+for f in sorted(fs, key=os.path.getmtime, reverse=True):
+    r = None
+    for line in open(f):
+        try: r = find(json.loads(line)) or r
+        except ValueError: pass
+    if r:
+        p = r.get("primary") or {}
+        reset = time.strftime("%Y-%m-%dT%H:%M", time.localtime(p.get("resets_at") or 0))
+        open(sys.argv[1], "a").write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')}\t{p.get('used_percent')}\t{reset}\t{r.get('plan_type')}\n")
+        break
+PY
+  chmod 600 $out/usage.log $out/codex-quota.log 2>/dev/null || true   # older versions left them readable by others
+  return $rc
+}
+trap finish EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM   # without these, zsh skips the EXIT trap
+
+while getopts "n:m:e:r:t:f:d:j:b:" o; do case $o in
+  n) name=${OPTARG//\//-};; m) model=$OPTARG;; e) effort=$OPTARG;; r) conv=$OPTARG;; j) job=$OPTARG;; b) base_opt=$OPTARG;;
+  t) secs=${OPTARG%s};; f) pfile=$OPTARG;; d) src=${OPTARG:A} dir_given=1;; *) exit 2;; esac; done
+shift $((OPTIND-1))
+(( ${JOBS[(Ie)$job]} )) || die 2 "-j <job> is required: ${JOBS[*]}"
+[[ $prov == codex && -n $conv ]] && die 2 "-r is not supported for codex"
+[[ $secs == <-> ]] || die 2 "-t must be a whole number of seconds, not '$secs'"
+prompt=""
+if [[ -n $pfile ]]; then [[ -f $pfile && -r $pfile ]] || die 2 "cannot read the prompt file $pfile"; prompt=$(<"$pfile"); fi
+prompt=${prompt:-${1:-}}
+[[ -n $prompt ]] || die 2 "a prompt or -f <file> is required"
+
+if [[ $prov == agy && $job == architect ]]; then  # every architect call carries the full brief
+  missing=(); for s in $BRIEF_SECTIONS; do grep -qiF "## $s" <<<"$prompt" || missing+=("## $s"); done
+  hint=""; [[ -f $BRIEF_TEMPLATE ]] && hint=". Template: $BRIEF_TEMPLATE"
+  (( $#missing )) && die 2 "architect brief is missing: ${(j:, :)missing}$hint"
+fi
+
+python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null || die 4 "Python 3.10 or newer is needed as python3 on PATH"
+check_permission
+cli=$prov; [[ $prov == cursor ]] && cli=cursor-agent
+(( $+commands[$cli] )) || die 4 "$cli is not installed, or not on PATH"
+scratch=$(mktemp -d ${TMPDIR:-/tmp}/ext-agent.XXXXXX) || exit 4
+
+if [[ $prov == agy && -z $model ]]; then
+  case $job in architect) model=$AGY_ARCH;; review|bughunt) model=$AGY_PRO;; *) model=$AGY_FLASH;; esac
+fi
+if [[ $prov == agy && $model != (gemini|claude|gpt)-* ]]; then agy_latest $model; fi
+
+rules="RULES: read-only. Do not edit or create files and do not run anything that changes state.
+Never read anything under data/, .env or credential files. Cite a source URL or file:line for every
+claim. End with a 'Confidence / gaps' line."
+[[ $prov == agy ]] && rules+=$'\n'"No shell; use web search and the material in this prompt (URL reading and read-only file reading are fine)."
+[[ $job == review ]] && rules+=$'\n'"Review only what the TASK names (a diff range, files or a commit). Cite file:line for every finding; no finding without one."
+full="$rules"$'\n\nTASK:\n'"$prompt"
+
+# agy has no shell: for review/bughunt in a git repo, paste the branch log and a filtered, capped diff.
+# The base is resolved and pinned to a commit in the ORIGINAL repo, before the sanitized worktree exists.
+# Ref names, and anything the user's git config could add, stay out: they are private local text.
+if [[ $prov == agy && ( $job == review || $job == bughunt ) && -n $top ]]; then
+  base_ref=$base_opt
+  [[ -z $base_ref ]] && base_ref=$(git -C $top symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  base_ref=${base_ref:-main}
+  base_sha=$(git -C $top rev-parse -q --verify --end-of-options "$base_ref^{commit}" 2>/dev/null || true)
+  fork_sha=""; [[ -n $base_sha ]] && fork_sha=$(git -C $top merge-base $base_sha HEAD 2>/dev/null || true)
+  if [[ -z $fork_sha ]]; then
+    print -r -- "WARN no diff attached: HEAD has no common commit with the base '$base_ref'" >&2
+    full+=$'\n\n'"BRANCH CONTEXT: the base commit was not found; no diff attached. Read the files the TASK names."
+  else
+    dtmp=$scratch/diff
+    { git -C $top diff --no-color --no-ext-diff --no-textconv --submodule=short --src-prefix=a/ --dst-prefix=b/ \
+        $fork_sha HEAD -- . "${DIFF_EXCLUDE[@]}" | head -c $((DIFF_MAX_BYTES + 1)) > $dtmp; } || true
+    dsize=$(wc -c < $dtmp | tr -d ' ')
+    dlog=$(git -C $top log --format='%h %s' --no-decorate --no-notes --no-show-signature --no-color -n 200 "$base_sha..HEAD" 2>/dev/null || true)
+    full+=$'\n\n'"BRANCH CONTEXT (base commit ${base_sha:0:12}; data/, .env, credential and secret paths are excluded)"
+    full+=$'\nCommits:\n'"${dlog:-(none)}"
+    if (( dsize == 0 )); then full+=$'\nDiff: empty (no committed changes against the base).'
+    else
+      full+=$'\nDiff (git diff base...HEAD):\n'"$(head -c $DIFF_MAX_BYTES $dtmp)"
+      (( dsize > DIFF_MAX_BYTES )) && full+=$'\n[diff truncated at '"$DIFF_MAX_BYTES"' bytes; read the remaining files directly]'
+    fi
+  fi
+fi
+
+# The brief is exactly what the agent was sent, kept next to the answer. Creating it claims the file name.
+stem=$out/$(strftime '%Y%m%d-%H%M%S' $t0)-$prov-$name
+base=$stem
+for i in {2..100}; do
+  ( setopt noclobber; print -r -- "$full" > $base.brief.md ) 2>/dev/null && break
+  [[ -e $base.brief.md ]] || die 4 "cannot write to $out"
+  base=$stem-$i
+done
+
+# Quota: agy's Gemini models share one pool and its Claude/GPT models another, so cool down per pool.
+if [[ $prov == agy ]]; then [[ $model == gemini-* ]] && pool=gemini || pool=thirdparty; cool=$out/.quota-until-agy-$pool
+else pool=$prov; cool=$out/.quota-until-$prov; fi
+cool_until=""; [[ -f $cool ]] && cool_until=$(<$cool)
+if [[ $cool_until == <-> ]] && (( cool_until > EPOCHSECONDS )); then
+  echo "QUOTA_EXHAUSTED $prov/$pool cooldown until $(strftime '%a %H:%M' $cool_until); fall back to another agent"; exit 3
+fi
+if [[ $prov == agy ]]; then   # preflight from `agy usage` (no model call): fail fast before spending a turn
+  run 60 5 $scratch agy usage > $scratch/usage 2>/dev/null < /dev/null || true
+  reset=$(python3 -I -c '
+import sys, datetime as dt
+label = {"gemini": "Gemini Models", "thirdparty": "Claude and GPT models"}[sys.argv[1]]
+ends = [dt.datetime.fromisoformat(c[3].replace("Z", "+00:00")).timestamp()
+        for c in (l.rstrip("\n").split("\t") for l in sys.stdin)
+        if len(c) >= 4 and c[0] == label and c[2] == "0%" and c[3]]
+print(int(max(ends)) if ends else "")' $pool < $scratch/usage 2>/dev/null || true)
+  if [[ -n $reset ]]; then
+    print $reset > $cool
+    echo "QUOTA_EXHAUSTED agy/$pool until $(strftime '%a %H:%M' $reset); fall back to another agent"; exit 3
+  fi
+fi
+
+# agy-first (ADR 0016): before Codex runs, agy gets the same job and raw prompt. Blind: its answer never
+# reaches Codex. Bounded by a time limit; any failure (usage, quota, timeout, empty) warns on stderr and Codex runs.
+# The one exception is a refusal: that is final for Codex too.
+if [[ $prov == codex && -z ${EXT_AGENT_AGY_FIRST_CHILD:-} ]]; then
+  print -r -- "$prompt" > $scratch/prompt
+  cargs=(agy -j $job -n $name-agyfirst -t $secs -f $scratch/prompt)
+  [[ -n $top || -n $dir_given ]] && cargs+=(-d $src)
+  [[ -n $base_opt ]] && cargs+=(-b $base_opt)
+  arc=0
+  run $((secs + 300)) 20 $PWD env EXT_AGENT_AGY_FIRST_CHILD=1 EXT_AGENT_OUT=$out $self "${cargs[@]}" > $scratch/agyfirst 2>&1 < /dev/null || arc=$?
+  lines=(${(f)"$(<$scratch/agyfirst)"})
+  refused=(${(M)lines:#ext-agent: refused: *})
+  (( arc == 2 && $#refused )) && { print -r -- "$refused[1]" >&2; exit 2; }
+  alines=(${(M)lines:#answer: *})
+  apath=${${alines[-1]:-}#answer: }
+  if (( arc == 0 )) && [[ -n $apath && -s $apath ]]; then
+    print -r -- "agy-first: answer: $apath" >&2
+  else
+    print -r -- "WARN agy-first skipped (exit $arc): ${lines[-1]:-no output}; continuing with Codex" >&2
+  fi
+fi
+
+# Sanitize: in a git repo, run the agent in a throwaway detached worktree of HEAD,
+# so ignored/untracked files (data/, .env, scratch) aren't there to read. No hooks: one could copy them in.
+# Outside a repo, run it in an empty folder.
+wt=$(mktemp -d ${TMPDIR:-/tmp}/ext-agent-wt.XXXXXX) || exit 4
+wt=${wt:A} dir=$wt
+if [[ -n $top ]]; then
+  git -C $top -c core.hooksPath=/dev/null worktree add -q --detach $wt HEAD 2>/dev/null || die 4 "sanitized worktree failed"
+  dir=$wt/${prefix%/}; dir=${dir%/}
+  [[ -d $dir ]] || die 4 "$src is not in the last commit, so the clean checkout does not have it"
+  full+=$'\n\n'"NOTE: you are in a clean checkout of commit $(git -C $wt rev-parse --short HEAD); uncommitted changes are not visible."
+  print -r -- "$full" >| $base.brief.md
+fi
+check_permission   # again: it may have been withdrawn since the start
+
+rc=0
+case $prov in
+  agy)
+    args=(-p "$full" --output-format json --mode plan --print-timeout ${secs}s --model $model)
+    [[ -n $effort ]] && args+=(--effort $effort); [[ -n $conv ]] && args+=(--conversation $conv)
+    # Headless agy auto-denies file reads; allow them for this call only, scoped to the sanitized worktree.
+    [[ -n $top ]] && args+=(--settings "{\"permissions\":{\"allow\":[\"read_file($wt/**)\",\"list_dir($wt/**)\",\"grep_search($wt/**)\"]}}")
+    run $secs 5 $dir agy "${args[@]}" > $base.json 2> $base.err < /dev/null || rc=$? ;;
+  codex)
+    args=(exec -s read-only --skip-git-repo-check -C $dir -o $base.md)
+    [[ -n $model ]] && args+=(-m $model); [[ -n $effort ]] && args+=(-c model_reasoning_effort=$effort)
+    run $secs 5 $dir codex "${args[@]}" "$full" > $base.log 2> $base.err < /dev/null || rc=$? ;;
+  cursor)
+    args=(-p --mode ask --trust --workspace $dir --output-format json)
+    [[ -n $model ]] && args+=(--model $model); [[ -n $conv ]] && args+=(--resume $conv)
+    run $secs 5 $dir cursor-agent "${args[@]}" "$full" > $base.json 2> $base.err < /dev/null || rc=$? ;;
+esac
+
+if [[ -f $base.json ]]; then   # agy and cursor answer in JSON: pull out the text and the resume id
+  python3 -I - $prov $base.json $base.md <<'PY'
+import json, sys
+prov, src, dst = sys.argv[1:]
+try: d = json.load(open(src))
+except Exception: d = {}
+if not isinstance(d, dict): d = {}
+text = d.get("response") or d.get("result") or ""
+if text: open(dst, "w").write(text if isinstance(text, str) else json.dumps(text))
+rid = d.get("conversation_id") or d.get("session_id") or d.get("chatId")
+print("status", d.get("status") or d.get("subtype"), "| resume", rid, *(["| denied", d.get("denied_actions")] if prov == "agy" else []))
+PY
+fi
+
+if [[ ! -s $base.md ]] && grep -qiE "RESOURCE_EXHAUSTED|usage limit|rate limit|quota|too many requests|\b429\b" $base.err 2>/dev/null; then
+  python3 -I - "$base.err" "$cool" <<'PY'
+import re, sys, time
+t = open(sys.argv[1], errors="replace").read()
+msg = (re.search(r"error: (.*)", t) or [None, t.strip().splitlines()[-1][:200]])[1]
+m = re.search(r"(?:Resets|try again) in (?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", t, re.I)
+if m and any(m.groups()):
+    secs = sum(int(g or 0) * k for g, k in zip(m.groups(), (3600, 60, 1)))
+    open(sys.argv[2], "w").write(str(int(time.time()) + secs))
+print("QUOTA_EXHAUSTED", msg)
+PY
+  exit 3
+fi
+if [[ ! -s $base.md ]]; then
+  (( rc == 142 )) && why="timed out after ${secs}s" || why="exit $rc, empty answer"
+  print -r -- "FAILED $prov: $why; see $base.err"; exit 4
+fi
+print -r -- "answer: $base.md"

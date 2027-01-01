@@ -1,5 +1,8 @@
 import argparse
 import importlib.util
+import os
+import shlex
+import shutil
 import sys
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -7,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+ROOT = Path(__file__).resolve().parent.parent
 BIN = Path(__file__).resolve().parent.parent / "bin"
 
 
@@ -23,7 +27,8 @@ orch = _load("orch_brief_mod", "orch")
 
 REQUIRED_RULES = (
     "Never push or merge to the default branch; work lands through a PR after approval.",
-    "Run heavy local jobs (training, big test suites, process pools) via `~/.claude/bin/heavy-slot -- <cmd>`.",
+    "Run heavy local jobs (training, big test suites, process pools) via "
+    f"`{shlex.quote(str(ROOT / 'bin' / 'heavy-slot'))} -- <cmd>`.",
     "Never send secrets, credentials, private or proprietary data (including competition/client data and personal details) to external agents.",
 )
 
@@ -38,6 +43,17 @@ def test_worker_brief_ends_with_always_on_rules():
     assert "Task Brief:\nDo the thing.\n" in prompt
     assert "Test command: `pytest -q`" in prompt
     _assert_ends_with_rules(prompt)
+
+
+def test_heavy_job_rule_names_a_command_that_works_from_a_path_with_spaces(tmp_path):
+    hub = tmp_path / "my hub"
+    for name in ("bin", "lib"):
+        shutil.copytree(ROOT / name, hub / name, ignore=shutil.ignore_patterns("__pycache__"))
+    copy = _load("orch_brief_spaces_mod", hub / "bin" / "orch")
+    rule = next(r for r in copy.WORKER_ALWAYS_ON_RULES if "heavy" in r)
+    command = shlex.split(rule.split("`")[1].removesuffix(" -- <cmd>"))
+    assert command == [str(hub / "bin" / "heavy-slot")]
+    assert os.access(command[0], os.X_OK)
 
 
 def test_worker_brief_without_test_cmd_still_ends_with_rules():

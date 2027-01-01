@@ -48,7 +48,7 @@ class Env:
         self.common_dir = tmp_path / "repo" / ".git"
         self.common_dir.mkdir(parents=True)
         self.repos_file = tmp_path / "repos.json"
-        self.repos_file.write_text(json.dumps({"repos": {"demo": {"path": str(tmp_path / "repo")}}}))
+        self.repos_file.write_text(json.dumps({"repos": {"demo": {"path": str(tmp_path / "repo"), "external_agents": True}}}))
         self.hub = tmp_path / "hub"
         self.rubric_file = self.hub / "rules" / "review.md"
         self.rubric_file.parent.mkdir(parents=True)
@@ -107,7 +107,8 @@ class Env:
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
         monkeypatch.setattr(orch, "run", fake_git)
-        monkeypatch.setattr(orch.subprocess, "run", self._fake_agy)
+        monkeypatch.setattr(orch.external_agents, "_git", lambda path, *a: fake_git(["git", *a], path).stdout.rstrip("\n"))
+        monkeypatch.setattr(orch, "_run_ext_agent", self._fake_agy)
 
         def fake_codex(codex_bin, wt, prompt, log, env, model=None):
             self.calls.append("codex")
@@ -133,9 +134,7 @@ class Env:
 
         return wrapper
 
-    def _fake_agy(self, cmd, **kw):
-        if cmd[0] == "git":  # only reached when a test keeps the real run()
-            return REAL_RUN(cmd, **kw)
+    def _fake_agy(self, cmd, cwd, timeout):
         self.calls.append("agy")
         self.agy_cmds.append(cmd)
         self.agy_prompts.append(Path(cmd[cmd.index("-f") + 1]).read_text())
@@ -143,11 +142,14 @@ class Env:
             self.during_agy()
         mode = self.agy_mode
         if mode == "timeout":
-            raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            raise subprocess.TimeoutExpired(cmd, timeout)
         if mode == "missing":
             raise FileNotFoundError(cmd[0])
+        if mode == "usage":
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="ext-agent: -t must be a number\n")
         if mode == "refused":
-            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="repo is off-limits\n")
+            line = orch.external_agents.REFUSAL_PREFIX + "external_agents is false for alias 'demo'.\n"
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr=line)
         if mode == "quota":
             return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="quota exhausted\n")
         answer = self.tmp / "agy-answer.md"

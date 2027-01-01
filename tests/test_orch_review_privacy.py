@@ -11,6 +11,7 @@ from test_orch_review_agy import REAL_RUN, TASK_ID, Env, _args, orch
 
 ROOT = Path(__file__).resolve().parent.parent
 REAL_GIT_RUN = orch.run
+REAL_CHECK_GIT = orch.external_agents._git
 REAL_CODEX_REVIEW = orch._run_codex_review
 REAL_CURSOR_REVIEW = orch._run_cursor_review
 REVIEWERS = ("codex", "cursor", "both")
@@ -67,6 +68,7 @@ def real_git(tmp_path, monkeypatch):
     """Env with real git; HOME is a temp dir."""
     env = Env(tmp_path, monkeypatch)
     monkeypatch.setattr(orch, "run", REAL_GIT_RUN)
+    monkeypatch.setattr(orch.external_agents, "_git", REAL_CHECK_GIT)
     env.home = tmp_path / "home"
     env.home.mkdir()
     monkeypatch.setenv("HOME", str(env.home))
@@ -157,7 +159,7 @@ def test_repo_opted_out_under_a_second_alias_is_refused(real_git, tmp_path, revi
 def test_registered_path_that_is_not_a_repo_is_refused(real_git, tmp_path, path):
     _set_worktree(real_git, _make_repo(tmp_path / "private"))
     (tmp_path / "plain-dir").mkdir()
-    _register(real_git, {"demo": {"path": str(tmp_path / path)}})
+    _register(real_git, {"demo": {"path": str(tmp_path / path), "external_agents": True}})
     _assert_refused(real_git, "codex", "not the root of a git repo")
 
 
@@ -187,18 +189,42 @@ def test_worktree_git_does_not_list_is_refused(real_git, tmp_path):
 @pytest.mark.parametrize("flag_gone", [{}, {"external_agents": False}])
 def test_another_alias_with_a_path_not_on_disk_does_not_refuse(real_git, tmp_path, flag_gone):
     _set_worktree(real_git, _make_repo(tmp_path / "open"))
-    _register(real_git, {"gone": {"path": str(tmp_path / "gone"), **flag_gone}, "demo": {"path": str(tmp_path / "open")}})
+    _register(real_git, {"gone": {"path": str(tmp_path / "gone"), **flag_gone},
+                         "demo": {"path": str(tmp_path / "open"), "external_agents": True}})
     orch.cmd_review(_args())
     assert real_git.calls == ["agy", "codex"]
 
 
-@pytest.mark.parametrize("flag", [{}, {"external_agents": True}])
-def test_registered_worktree_is_allowed_through_tilde_and_symlink(real_git, flag):
+def test_registered_worktree_is_allowed_through_tilde_and_symlink(real_git):
     _set_worktree(real_git, _make_repo(real_git.home / "code"))
     (real_git.home / "link").symlink_to(real_git.home / "code")
-    _register(real_git, {"demo": {"path": "~/link", **flag}})
+    _register(real_git, {"demo": {"path": "~/link", "external_agents": True}})
     orch.cmd_review(_args())
     assert real_git.calls == ["agy", "codex"]
+
+
+@every_reviewer
+def test_a_repo_without_an_answer_is_refused_and_told_what_to_add(tmp_path, monkeypatch, reviewer):
+    env = Env(tmp_path, monkeypatch)
+    _register(env, {"demo": {"path": str(tmp_path / "repo")}})
+    _assert_refused(env, reviewer, f"alias 'demo' has no answer in {env.repos_file}: add \"external_agents\": true")
+
+
+def test_another_repo_without_an_answer_blocks_nothing(real_git, tmp_path):
+    _set_worktree(real_git, _make_repo(tmp_path / "open"))
+    _make_repo(tmp_path / "unanswered")
+    _register(real_git, {"new": {"path": str(tmp_path / "unanswered")},
+                         "demo": {"path": str(tmp_path / "open"), "external_agents": True}})
+    orch.cmd_review(_args())
+    assert real_git.calls == ["agy", "codex"]
+
+
+@every_reviewer
+def test_no_answer_under_a_second_alias_is_refused(real_git, tmp_path, reviewer):
+    _set_worktree(real_git, _make_repo(tmp_path / "private"))
+    path = str(tmp_path / "private")
+    _register(real_git, {"demo": {"path": path, "external_agents": True}, "old": {"path": path}})
+    _assert_refused(real_git, reviewer, "alias 'old' has no answer")
 
 
 def _revoke(env):
@@ -231,12 +257,12 @@ def test_permission_revoked_before_the_first_dispatch_sends_nothing(tmp_path, mo
     with pytest.raises(SystemExit) as exc:
         orch.cmd_review(_args(reviewer))
     assert env.calls == []
-    assert "external_agents is false. Nothing was sent." in exc.value.code
+    assert exc.value.code.endswith(". Nothing was sent.") and "external_agents is false" in exc.value.code
 
 
 def test_permission_revoked_between_codex_and_cursor_keeps_the_finished_review(tmp_path, monkeypatch, capsys):
     env = Env(tmp_path, monkeypatch)
-    real_check = orch._external_review_refusal
+    real_check = orch.external_agents.task_refusal
     checks = []
 
     def check(*args):
@@ -245,7 +271,7 @@ def test_permission_revoked_between_codex_and_cursor_keeps_the_finished_review(t
             _revoke(env)
         return real_check(*args)
 
-    monkeypatch.setattr(orch, "_external_review_refusal", check)
+    monkeypatch.setattr(orch.external_agents, "task_refusal", check)
     with pytest.raises(SystemExit) as exc:
         orch.cmd_review(_args("both"))
     assert len(env.calls) == 2 and env.calls[0] == "agy"
@@ -255,12 +281,22 @@ def test_permission_revoked_between_codex_and_cursor_keeps_the_finished_review(t
     assert f"=== {ran.upper()} REVIEW ===" in capsys.readouterr().out
 
 
-def test_ext_agent_refusal_still_lets_an_authorized_codex_review_run(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("reviewer", ["codex", "both"])
+def test_ext_agent_refusal_ends_the_review(tmp_path, monkeypatch, reviewer):
     env = Env(tmp_path, monkeypatch)
     env.agy_mode = "refused"
+    with pytest.raises(SystemExit) as exc:
+        orch.cmd_review(_args(reviewer))
+    assert env.calls == ["agy"]  # ext-agent was called, and nothing after it
+    assert "refused: external_agents is false for alias 'demo'. Nothing was sent." in exc.value.code
+
+
+def test_ext_agent_usage_error_does_not_end_the_review(tmp_path, monkeypatch, capsys):
+    env = Env(tmp_path, monkeypatch)
+    env.agy_mode = "usage"
     orch.cmd_review(_args())
     assert env.calls == ["agy", "codex"]
-    assert "WARN agy first-check skipped: ext-agent exit 2" in capsys.readouterr().err
+    assert "WARN agy first-check skipped: ext-agent exit 2: usage error" in capsys.readouterr().err
 
 
 @every_reviewer
