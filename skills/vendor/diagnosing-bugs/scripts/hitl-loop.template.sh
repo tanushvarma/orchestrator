@@ -14,8 +14,14 @@
 #
 # `capture` prints its value back to the terminal, where the agent reads it,
 # so capture observations, and leave signing in to the user as a `step`.
+#
+# VAR must start with a letter: names starting with _ are for the helpers.
 
 set -euo pipefail
+
+[[ -t 0 ]] || { echo "This needs an interactive terminal: run it in yours." >&2; exit 1; }
+
+_CAPTURED=()
 
 step() {
   printf '\n>>> %s\n' "$1"
@@ -23,10 +29,12 @@ step() {
 }
 
 capture() {
-  local var="$1" question="$2" answer
-  printf '\n>>> %s\n' "$question"
-  read -r -p "    > " answer
-  printf -v "$var" '%s' "$answer"
+  [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || { echo "capture: bad name: $1" >&2; exit 1; }
+  local _answer
+  printf '\n>>> %s\n' "$2"
+  read -r -p "    (remove any secrets first) > " _answer
+  printf -v "$1" '%s' "$_answer"
+  _CAPTURED+=("$1=$_answer")
 }
 
 # --- edit below ---------------------------------------------------------
@@ -40,5 +48,4 @@ capture ERROR_MSG "Paste the error message (or 'none'):"
 # --- edit above ---------------------------------------------------------
 
 printf '\n--- Captured ---\n'
-printf 'ERRORED=%s\n' "$ERRORED"
-printf 'ERROR_MSG=%s\n' "$ERROR_MSG"
+(( ! ${#_CAPTURED[@]} )) || printf '%s\n' "${_CAPTURED[@]}"
