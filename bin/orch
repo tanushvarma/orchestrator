@@ -20,9 +20,18 @@ from pathlib import Path
 from typing import Callable
 
 HUB_DIR = Path(__file__).resolve().parent.parent
-REPOS_FILE = HUB_DIR / "repos.json"
+sys.path.insert(0, str(HUB_DIR / "lib"))
+import orch_paths  # noqa: E402
+
+PATH_ERROR: str | None = None  # main() refuses to run any command while this is set
+try:
+    CONFIG_DIR, STATE_DIR = orch_paths.config_dir(), orch_paths.state_dir()
+except orch_paths.PathError as exc:
+    CONFIG_DIR = STATE_DIR = orch_paths.UNRESOLVED
+    PATH_ERROR = str(exc)
+
+REPOS_FILE = CONFIG_DIR / "repos.json"
 REVIEW_RUBRIC_FILE = HUB_DIR / "rules" / "review.md"
-STATE_DIR = HUB_DIR / "state"
 LOGS_DIR = STATE_DIR / "logs"
 HANDOFFS_DIR = STATE_DIR / "handoffs"
 LEDGER_FILE = STATE_DIR / "ledger.json"
@@ -45,8 +54,10 @@ def now_iso() -> str:
 
 def load_config() -> dict:
     if not REPOS_FILE.exists():
-        sys.exit(f"Missing {REPOS_FILE}: copy repos.example.json to repos.json and edit it")
-    return json.loads(REPOS_FILE.read_text())
+        sys.exit(orch_paths.missing_repos_message(REPOS_FILE))
+    cfg = json.loads(REPOS_FILE.read_text())
+    orch_paths.expand_repo_paths(cfg)
+    return cfg
 
 
 def load_ledger() -> dict:
@@ -56,7 +67,8 @@ def load_ledger() -> dict:
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = Path(os.path.realpath(path))  # replace the file behind a symlink, not the link itself
+    orch_paths.make_private_dir(path.parent)
     tmp_name: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -88,7 +100,7 @@ def save_ledger(ledger: dict) -> None:
 @contextlib.contextmanager
 def _ledger_lock():
     """Exclusive advisory lock around a ledger read-modify-write."""
-    LEDGER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LEDGER_LOCK_FILE.parent)
     with LEDGER_LOCK_FILE.open("a") as lock_f:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
         try:
@@ -403,7 +415,7 @@ def parse_claude_json(stdout: str) -> dict:
 def _ensure_worker_tmux_window(task_id: str, live_log: Path) -> None:
     """Ensure the worker's live log file exists for `orch hud` to tail (no per-worker tmux windows)."""
     try:
-        live_log.parent.mkdir(parents=True, exist_ok=True)
+        orch_paths.make_private_dir(live_log.parent)
         live_log.touch(exist_ok=True)
     except OSError:
         return
@@ -485,7 +497,7 @@ def run_claude_worker(
     allowed_tools: str | None = None,
     on_live_update: Callable[[dict], None] | None = None,
 ) -> dict:
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LOGS_DIR)
     claude_bin = os.environ.get("ORCH_CLAUDE_BIN") or "claude"
     worker_tools = os.environ.get("ORCH_WORKER_TOOLS") or "Bash,Read,Edit,Write,Grep,Glob,WebFetch,WebSearch"
     cmd = [
@@ -722,7 +734,7 @@ def write_relay_handoff(
     brief: str,
     feedback: str | None = None,
 ) -> Path:
-    HANDOFFS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(HANDOFFS_DIR)
     handoff_path = HANDOFFS_DIR / f"{task_id}-relay-{relay_index}.md"
 
     pct = (tokens / ctx_window * 100.0) if ctx_window else 0.0
@@ -1346,8 +1358,9 @@ def _external_review_refusal(task: dict, wt: Path) -> str | None:
     if repos[alias].get("external_agents", True) is False:
         return "external_agents is false"
 
+    orch_paths.expand_repo_paths(cfg)
     # The alias may have been reassigned since the task was spawned: check the worktree itself.
-    repo_path = Path(os.path.expanduser(repos[alias]["path"]))
+    repo_path = Path(repos[alias]["path"])
     if not _is_git_root(repo_path):
         return "the path registered under this alias is not the root of a git repo"
     wt_common = _git_common_dir(wt)
@@ -1359,7 +1372,7 @@ def _external_review_refusal(task: dict, wt: Path) -> str | None:
     # The same repo may be registered twice; a "no" under any alias wins.
     for other, entry in repos.items():
         if entry.get("external_agents", True) is False and _same_dir(
-            wt_common, _git_common_dir(Path(os.path.expanduser(entry["path"])))
+            wt_common, _git_common_dir(Path(entry["path"]))
         ):
             return f"the same repo is not open to external agents under alias '{other}'"
     return None
@@ -1405,7 +1418,7 @@ def _stream_review_process(
     reviewer: str,
     stdin_text: str | None = None,
 ) -> tuple[int, str]:
-    live_log.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(live_log.parent)
     lines: list[str] = []
     rc = -1
 
@@ -1711,7 +1724,7 @@ def _agy_first_check_step(
                 file=sys.stderr,
             )
             return
-        agy_log.parent.mkdir(parents=True, exist_ok=True)
+        orch_paths.make_private_dir(agy_log.parent)
         agy_log.write_text(agy_text + "\n", encoding="utf-8")
 
         # The review is saved from here on: a ledger failure is reported, never silently orphaned.
@@ -1817,7 +1830,7 @@ def cmd_review(args: argparse.Namespace) -> None:
         "correctness, edge cases, architecture, and attribution hygiene. Do not attempt any edits or mutating commands.\n"
     )
 
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LOGS_DIR)
     reserved = reserve_review_num(args.task_id)
     if reserved is None:
         sys.exit(f"Unknown task_id: {args.task_id} (removed from the ledger during review)")
@@ -2151,6 +2164,8 @@ def main() -> None:
     s_hud.set_defaults(func=cmd_hud)
 
     args = p.parse_args()
+    if PATH_ERROR:
+        sys.exit(f"orch: {PATH_ERROR}")
     args.func(args)
 
 

@@ -19,11 +19,12 @@ Any agent (Claude, agy, codex, cursor, a script) or the user calls it the same w
                                        # other chat content
     ask-local --status | --stop
 
-Models live in local-models.json (repo root): name -> gguf path + llama-server flags, plus
+Models live in local-models.json (~/.config/orchestrator/ if there is one, else the copy
+shipped with this checkout): name -> gguf path + llama-server flags, plus
 optional "thinking" (bool, default false) and "max_tokens" (int, default 1024). Every request
 sends enable_thinking and max_tokens explicitly; a reply cut off by the cap prints a note.
-Each call appends a start and an end record to state/local/runs/<run_id>.jsonl
-(chat turns too, caller "chat"). orch-hud (slaves tab) and agentboard (usage tab) read
+Each call appends a start and an end record to local/runs/<run_id>.jsonl in
+the orchestrator's state folder (chat turns too, caller "chat"). orch-hud (slaves tab) and agentboard (usage tab) read
 those files. The server starts on demand (chat: on the first message) and a detached
 watcher stops it after LOCAL_LLM_IDLE_S idle seconds. Asking for a model other than the
 loaded one (-m, --start, or the chat) waits for every in-flight run, from any process, to
@@ -34,9 +35,9 @@ file), LOCAL_LLM_PORT (8080), LOCAL_LLM_IDLE_S (600), LOCAL_LLM_ARGS (extra llam
 flags appended after the registry's), LOCAL_LLM_SYSTEM (system prompt), LOCAL_LLM_MAX_TOKENS
 (output cap; overrides the registry's max_tokens, default 1024),
 ASK_LOCAL_CALLER (override caller label).
-Handoff files (state/local/handoff/): inbox.md (brief waiting for the chat), thread (active
+Handoff files (local/handoff/ in the state folder): inbox.md (brief waiting for the chat), thread (active
 handoff thread id), last_reply.md (latest reply in that thread). chat.pid marks a running chat.
-Exit: 0 ok, 2 empty prompt/unknown model, 3 server failed or wait timed out, 4 request failed, 130 cancelled.
+Exit: 0 ok, 2 empty prompt/unknown model, 3 server failed, wait timed out or no usable state folder, 4 request failed, 130 cancelled.
 """
 import asyncio
 import fcntl
@@ -64,7 +65,15 @@ from textual.widgets import Collapsible, Input, Markdown, OptionList, Static
 from textual.widgets.option_list import Option
 
 HUB = Path(__file__).resolve().parent.parent
-STATE = HUB / "state" / "local"
+sys.path.insert(0, str(HUB / "lib"))
+import orch_paths  # noqa: E402
+
+PATH_ERROR: str | None = None  # main() refuses everything but --help while this is set
+try:
+    STATE = orch_paths.state_dir() / "local"
+except orch_paths.PathError as exc:
+    STATE = orch_paths.UNRESOLVED
+    PATH_ERROR = str(exc)
 RUNS = STATE / "runs"
 PIDFILE = STATE / "server.pid"
 LOCKFILE = STATE / "server.lock"
@@ -102,7 +111,10 @@ class ComputeError(Fail):
 
 
 def load_registry() -> dict:
-    path = Path(env("LOCAL_LLM_REGISTRY") or HUB / "local-models.json")
+    try:
+        path = Path(env("LOCAL_LLM_REGISTRY") or orch_paths.local_models_file())
+    except orch_paths.PathError as e:
+        raise Fail(3, str(e))
     try:
         reg = json.loads(path.read_text())
         reg["models"], reg["default"]
@@ -170,7 +182,7 @@ def _handoff_dir() -> Path:
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
@@ -230,7 +242,7 @@ def _healthy() -> bool:
 
 
 def _touch_last_used() -> None:
-    LAST_USED.parent.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(LAST_USED.parent)
     LAST_USED.touch()
 
 
@@ -317,7 +329,7 @@ def ensure_server(name: str | None = None, on_wait=None, cancel=None) -> None:
     failing. on_wait(loaded) fires when waiting begins, on_wait(None) when it ends;
     cancel (threading.Event) aborts the wait or the load with Cancelled."""
     name, path, args = resolve_model(name)
-    STATE.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(STATE)
     waited, deadline = None, time.time() + WAIT_TIMEOUT_S
     try:
         while True:
@@ -469,7 +481,7 @@ def run_logged(prompt: str, name: str, messages: list[dict], caller: str,
     """One logged call: start record, ensure server (waiting out in-flight runs on another
     model; "waiting"/"running" records mark that), request (restart once on a Metal
     compute error), end record. Shared by one-shot ask() and chat turns."""
-    RUNS.mkdir(parents=True, exist_ok=True)
+    orch_paths.make_private_dir(RUNS)
     run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     path = RUNS / f"{run_id}.jsonl"
     n = 1
@@ -962,6 +974,12 @@ class LocalChatApp(App):
 
 def main(argv: list[str]) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))  # still writes the end record
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if PATH_ERROR:
+        print(f"ask-local: {PATH_ERROR}", file=sys.stderr)
+        return 3
     if argv[:1] == ["--idle-watch"]:
         idle_watch(int(argv[1]))
         return 0
@@ -972,9 +990,6 @@ def main(argv: list[str]) -> int:
         pid = _server_pid()
         state = "ready" if _healthy() else ("loading" if pid else "stopped")
         print(f"{state} pid={pid or '-'} port={PORT} model={_loaded_model() or '-'} idle_stop={IDLE_S}s")
-        return 0
-    if argv[:1] in (["-h"], ["--help"]):
-        print(__doc__.strip())
         return 0
     if argv[:1] == ["--start"]:
         try:

@@ -508,6 +508,7 @@ def test_overlapping_spawn_processes_keep_every_record(tmp_path):
     hub = tmp_path / "hub"
     (hub / "bin").mkdir(parents=True)
     shutil.copy2(BIN / "orch", hub / "bin" / "orch")
+    shutil.copytree(BIN.parent / "lib", hub / "lib")
     worker = tmp_path / "fake-claude"
     worker.write_text(FAKE_WORKER.format(python=sys.executable))
     worker.chmod(0o755)
@@ -526,7 +527,8 @@ def test_overlapping_spawn_processes_keep_every_record(tmp_path):
     (hub / "state").mkdir()
     (hub / "state" / "ledger.json").write_text(json.dumps({"tasks": {}}))
 
-    env = {**git_env, "ORCH_CLAUDE_BIN": str(worker)}
+    env = {**git_env, "ORCH_CLAUDE_BIN": str(worker),
+           "ORCH_CONFIG_DIR": str(hub), "ORCH_STATE_DIR": str(hub / "state")}
     env.pop("TMUX", None)
     start = time.monotonic()
     procs = [
