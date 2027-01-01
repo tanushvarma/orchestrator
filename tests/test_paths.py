@@ -813,7 +813,7 @@ def _recorded_programs(hub):
 @pytest.mark.parametrize("kind", ["config", "state"])
 def test_every_command_refuses_during_a_conflict(hub, command, kind):
     log, env = _recorded_programs(hub)
-    hub.add_config(hub.root, hub.tmp)
+    hub.add_config(hub.root, hub.tmp, external_agents=True)
     hub.add_state(hub.old_state, "OLDMARK")
     before = hub.snapshot()
     if command != "status":

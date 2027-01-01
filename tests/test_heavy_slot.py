@@ -227,10 +227,10 @@ def test_a_free_slot_is_used_while_another_is_held(box):
 
 # ------------------------------------------------------------------ command line and exit codes
 def test_arguments_stdin_and_priority_are_passed_on(box):
-    script = "import os, sys; print(sys.argv[1:], sys.stdin.read(), os.nice(0))"
+    script = "import os, sys; print(sys.argv[1:], sys.stdin.read(), os.getpriority(os.PRIO_PROCESS, 0))"
     proc = box.start("--", sys.executable, "-c", script, "a b", "", "*", "--", "-n", stdin=subprocess.PIPE)
     out, _ = proc.communicate("input", timeout=30)
-    assert out == f"{['a b', '', '*', '--', '-n']} input {min(os.nice(0) + 10, 20)}\n"
+    assert out == f"{['a b', '', '*', '--', '-n']} input {min(os.getpriority(os.PRIO_PROCESS, 0) + 10, 20)}\n"
 
 
 @pytest.mark.parametrize("script, code", [("exit 0", 0), ("exit 7", 7), ("kill -9 $$", 137), ("kill -15 $$", 143)])
