@@ -132,10 +132,9 @@ bin/orch cleanup demo-say-hello
 
 | Tool | What it does |
 | --- | --- |
-| `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy and the local model. |
+| `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy, the Gemini web app and the local model. |
 | `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. The 300k message points to `~/.claude/skills/handoff/SKILL.md`, which isn't in this repo yet. |
 | `bin/ask-local` | Sends a prompt to a local llama.cpp model from `local-models.json`, or opens a full-screen chat, so agents and scripts can do small text jobs offline. |
-| `bin/gemini-app` | Runs several chats in the Gemini Mac app in parallel. See [docs/gemini-app.md](docs/gemini-app.md). |
 | `bin/focus` | A pomodoro timer for the tmux status bar. Adds finished focus periods to a daily Markdown note. |
 
 `bin/orch` is plain Python and uses git directly. `orch-hud`, `agentboard`, `ask-local` and `focus` are single-file [uv scripts](https://docs.astral.sh/uv/guides/scripts/) that fetch what they need on first run.
