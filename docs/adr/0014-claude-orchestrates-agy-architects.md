@@ -3,6 +3,7 @@
 - **Status:** Accepted; partly superseded by 0015 (Cursor second opinion) and 0016 (agy code review)
 - **Date:** 2026-12-11
 - **Supersedes:** ADR 0009 decision 2 (agy or Claude as interchangeable orchestrator).
+- **Amended by ADR 0018** (2027-01-01): the orchestrator role loads through `orch-claude`, and agy, Codex, Cursor and CodeRabbit are optional (decisions 1-3).
 
 ## Context
 ADR 0009 let agy and Claude take turns as orchestrator, with shared rules in `~/.gemini/config/GEMINI.md`. In practice Claude orchestrated, agy's Gemini quota runs out fast, and every headless agy call loaded the orchestrator rules, telling a one-question architect call to run `orch status` first.

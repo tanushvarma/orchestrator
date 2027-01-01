@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
+REAL_RUN = subprocess.run
 
 
 def _load(name, fname):
@@ -36,6 +37,7 @@ class Env:
         self.tmp = tmp_path
         self.calls: list[str] = []
         self.codex_prompts: list[str] = []
+        self.cursor_prompts: list[str] = []
         self.agy_cmds: list[list[str]] = []
         self.agy_prompts: list[str] = []
         self.agy_mode = "ok"
@@ -43,6 +45,14 @@ class Env:
         self.head = "a" * 40
         wt = tmp_path / "wt"
         wt.mkdir()
+        self.common_dir = tmp_path / "repo" / ".git"
+        self.common_dir.mkdir(parents=True)
+        self.repos_file = tmp_path / "repos.json"
+        self.repos_file.write_text(json.dumps({"repos": {"demo": {"path": str(tmp_path / "repo")}}}))
+        self.hub = tmp_path / "hub"
+        self.rubric_file = self.hub / "rules" / "review.md"
+        self.rubric_file.parent.mkdir(parents=True)
+        self.rubric_file.write_text("RUBRIC-SENTINEL\n")
         ledger = {
             "tasks": {
                 TASK_ID: {
@@ -68,9 +78,14 @@ class Env:
         monkeypatch.setattr(orch, "EXT_AGENT_BIN", ext)
         monkeypatch.setattr(orch, "LEDGER_FILE", self.ledger_file)
         monkeypatch.setattr(orch, "LEDGER_LOCK_FILE", tmp_path / "state" / "ledger.lock")
+        self.ledger_ops: list[str] = []
+        for name in ("_ledger_lock", "save_ledger"):
+            monkeypatch.setattr(orch, name, self._spy(name, getattr(orch, name)))
         monkeypatch.setattr(orch.shutil, "which", lambda name: f"/usr/bin/{name}")
         monkeypatch.setattr(orch, "_find_cursor_agent", lambda: "/usr/bin/cursor-agent")
-        monkeypatch.setattr(orch, "_load_shared_review_rubric", lambda: "RUBRIC-SENTINEL")
+        monkeypatch.setattr(orch, "HUB_DIR", self.hub)
+        monkeypatch.setattr(orch, "REPOS_FILE", self.repos_file)
+        monkeypatch.setattr(orch, "REVIEW_RUBRIC_FILE", self.rubric_file, raising=False)
 
         def fake_git(cmd, cwd=None, check=True, capture=True):
             out = ""
@@ -80,6 +95,12 @@ class Env:
                 out = "abc123 commit one"
             elif cmd[:2] == ["git", "status"]:
                 out = "?? private-notes.txt"
+            elif cmd == ["git", "rev-parse", "--git-common-dir"]:
+                out = f"{self.common_dir}\n"
+            elif cmd == ["git", "rev-parse", "--show-toplevel"]:
+                out = f"{cwd}\n"
+            elif cmd[:3] == ["git", "worktree", "list"]:
+                out = f"worktree {self.common_dir.parent}\nbare\n\nworktree {wt}\nHEAD {self.head}\n\n"
             elif cmd[:2] == ["git", "rev-parse"]:
                 out = self.head + "\n"
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
@@ -96,6 +117,7 @@ class Env:
 
         def fake_cursor(cursor_bin, wt, prompt, log, env, model=None):
             self.calls.append("cursor")
+            self.cursor_prompts.append(prompt)
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text("cursor ok\n")
             return "cursor ok", log
@@ -103,7 +125,16 @@ class Env:
         monkeypatch.setattr(orch, "_run_codex_review", fake_codex)
         monkeypatch.setattr(orch, "_run_cursor_review", fake_cursor)
 
+    def _spy(self, name, real):
+        def wrapper(*args, **kw):
+            self.ledger_ops.append(name)
+            return real(*args, **kw)
+
+        return wrapper
+
     def _fake_agy(self, cmd, **kw):
+        if cmd[0] == "git":  # only reached when a test keeps the real run()
+            return REAL_RUN(cmd, **kw)
         self.calls.append("agy")
         self.agy_cmds.append(cmd)
         self.agy_prompts.append(Path(cmd[cmd.index("-f") + 1]).read_text())
@@ -114,6 +145,8 @@ class Env:
             raise subprocess.TimeoutExpired(cmd, kw["timeout"])
         if mode == "missing":
             raise FileNotFoundError(cmd[0])
+        if mode == "refused":
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="repo is off-limits\n")
         if mode == "quota":
             return subprocess.CompletedProcess(cmd, 3, stdout="", stderr="quota exhausted\n")
         answer = self.tmp / "agy-answer.md"
@@ -170,18 +203,20 @@ def test_agy_prompt_inlines_rubric_and_has_no_git_instructions(tmp_path, monkeyp
     assert "private-notes.txt" not in prompt
     assert "Working Tree Status" not in prompt
 
-def test_codex_prompt_has_no_agy_text_and_is_unchanged(tmp_path, monkeypatch):
+
+def test_codex_prompt_is_exact_and_has_no_agy_text(tmp_path, monkeypatch):
     env = Env(tmp_path, monkeypatch)
     orch.cmd_review(_args())
     expected = (
-        "Review the changes on this branch strictly in read-only mode using the rubric and output format in ~/.codex/AGENTS.md.\n"
+        "RUBRIC-SENTINEL\n\n"
+        "---\n\n"
+        "Review the changes on this branch strictly in read-only mode using the rubric and output format above.\n"
         f"Task ID: {TASK_ID}\n"
         "Repo: demo\n"
         f"Branch: orch/{TASK_ID} (base: main)\n"
         "\n"
         "Task Brief:\ndo the thing\n\n"
-        "Commits (main..HEAD):\nabc123 commit one\n\n"
-        "Working Tree Status (git status --short):\n?? private-notes.txt\n"
+        "Commits (main..HEAD):\nabc123 commit one\n"
         "\n"
         "Inspect `git diff main...HEAD` and any relevant files in this worktree to verify spec compliance, "
         "correctness, edge cases, architecture, and attribution hygiene. Do not attempt any edits or mutating commands.\n"
@@ -269,22 +304,6 @@ def test_both_runs_agy_once_before_reviewers(tmp_path, monkeypatch):
     assert sorted(env.calls[1:]) == ["codex", "cursor"]
     assert env.task["review_count"] == 3
     assert set(env.task["last_review_logs"]) == {"codex", "cursor"}
-
-
-def test_rubric_decode_failure_warns_and_codex_runs(tmp_path, monkeypatch, capsys):
-    env = Env(tmp_path, monkeypatch)
-
-    def bad_rubric():
-        return b"\xff\xfe".decode("utf-8")
-
-    monkeypatch.setattr(orch, "_load_shared_review_rubric", bad_rubric)
-    orch.cmd_review(_args())
-    assert env.calls == ["codex"]
-    cap = capsys.readouterr()
-    warn = [l for l in cap.err.splitlines() if l.startswith("WARN agy first-check skipped:")]
-    assert len(warn) == 1 and "UnicodeDecodeError" in warn[0]
-    assert CODEX_TEXT in cap.out
-    assert env.task["review_count"] == 3
 
 
 def test_agy_ledger_write_failure_still_prints_saved_review(tmp_path, monkeypatch, capsys):

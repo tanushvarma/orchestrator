@@ -21,6 +21,7 @@ from typing import Callable
 
 HUB_DIR = Path(__file__).resolve().parent.parent
 REPOS_FILE = HUB_DIR / "repos.json"
+REVIEW_RUBRIC_FILE = HUB_DIR / "rules" / "review.md"
 STATE_DIR = HUB_DIR / "state"
 LOGS_DIR = STATE_DIR / "logs"
 HANDOFFS_DIR = STATE_DIR / "handoffs"
@@ -331,13 +332,25 @@ def resolve_repo(cfg: dict, alias: str) -> tuple[dict, Path]:
     return repo, real_path
 
 
+def _git_stdout(path: Path, *args: str) -> str | None:
+    """Output of a git command run in `path`, or None if it fails or `path` is missing or unusable."""
+    try:
+        res = run(["git", *args], cwd=path, check=False)
+    except (OSError, ValueError):
+        return None
+    return res.stdout.rstrip("\n") if res.returncode == 0 else None
+
+
+def _git_common_dir(path: Path) -> Path | None:
+    """Real path of the git dir shared by a repo and all its worktrees; None if `path` is not in a repo."""
+    out = _git_stdout(path, "rev-parse", "--git-common-dir")
+    return None if out is None else Path(os.path.realpath(path / out))
+
+
 def ensure_worktree_excluded(repo_path: Path) -> None:
-    res = run(["git", "rev-parse", "--git-common-dir"], cwd=repo_path, check=False)
-    if res.returncode != 0:
+    common_dir = _git_common_dir(repo_path)
+    if common_dir is None:
         return
-    common_dir = Path(res.stdout.strip())
-    if not common_dir.is_absolute():
-        common_dir = (repo_path / common_dir).resolve()
     exclude_file = common_dir / "info" / "exclude"
     exclude_file.parent.mkdir(parents=True, exist_ok=True)
     existing = exclude_file.read_text() if exclude_file.exists() else ""
@@ -1240,29 +1253,148 @@ def _find_cursor_agent() -> str | None:
     return None
 
 
-def _load_shared_review_rubric() -> str:
-    rubric_path = Path.home() / ".codex" / "AGENTS.md"
+def _load_review_rubric() -> str:
+    """The one review rubric, shared by every reviewer. Exits if it is unusable: there is no second copy."""
+    rubric = Path(os.path.realpath(REVIEW_RUBRIC_FILE))
+    if not rubric.is_relative_to(os.path.realpath(HUB_DIR)):  # a symlink could pull in a private file
+        sys.exit(f"The review rubric {REVIEW_RUBRIC_FILE} points outside {HUB_DIR}")
     try:
-        if rubric_path.is_file():
-            text = rubric_path.read_text(encoding="utf-8").strip()
-            if text:
-                return text
+        text = rubric.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.exit(f"Cannot read the review rubric {REVIEW_RUBRIC_FILE}: {exc}")
+    if not text:
+        sys.exit(f"The review rubric {REVIEW_RUBRIC_FILE} is empty")
+    return text
+
+
+# Git variables that redirect which repo a command reads, whatever directory it runs in.
+GIT_REDIRECT_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+
+def _same_dir(a: Path | None, b: Path | None) -> bool:
+    try:
+        # samefile rather than ==: macOS paths may differ only in letter case.
+        return a is not None and b is not None and os.path.samefile(a, b)
     except OSError:
-        pass
-    return (
-        "You are strictly a read-only code reviewer. Never attempt to modify files, "
-        "run mutating git/shell commands, or access the network.\n\n"
-        "Review Axes:\n"
-        "1. Spec compliance: requirements and acceptance criteria satisfied without scope creep.\n"
-        "2. Correctness & edge cases: bugs, off-by-ones, silent failures, race conditions, error handling.\n"
-        "3. AI/ML rigor (when applicable): data leakage, silent shape/dtype bugs, unverified metrics, split hygiene.\n"
-        "4. Architecture & maintainability: clean abstractions, no shortcuts/tech debt, ADR/glossary adherence.\n"
-        "5. Attribution hygiene: zero AI names, Co-Authored-By trailers, or agent attribution.\n\n"
-        "Output Format:\n"
-        "- Start with a one-line verdict: APPROVE, CHANGES_REQUESTED, or BLOCKED.\n"
-        "- Group findings by severity: BLOCKER, MAJOR, NIT.\n"
-        "- Cite exact path:line, concrete risk, and crisp fix suggestion. Skip pleasantries and diff recaps."
-    )
+        return False
+
+
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    obj: dict = {}
+    for key, value in pairs:
+        if key in obj:  # json would silently keep the last one, so a later "true" could hide a "false"
+            raise ValueError(f"duplicate key {json.dumps(key)}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _is_git_root(path: Path) -> bool:
+    """True only for the top folder of a repo or worktree: git also answers from any subfolder."""
+    top = _git_stdout(path, "rev-parse", "--show-toplevel")
+    return bool(top) and _same_dir(path, Path(top))
+
+
+def _is_listed_worktree(repo_path: Path, wt: Path) -> bool:
+    listing = _git_stdout(repo_path, "worktree", "list", "--porcelain") or ""
+    prefix = "worktree "
+    return any(_same_dir(wt, Path(line[len(prefix):])) for line in listing.split("\n") if line.startswith(prefix))
+
+
+def _external_review_refusal(task: dict, wt: Path) -> str | None:
+    """Why this task's repo may not be sent to an external reviewer, or None if it may.
+
+    Anything unknown or unreadable is a refusal, and nothing overrides one.
+    """
+    try:
+        cfg = json.loads(
+            REPOS_FILE.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_keys,
+            parse_constant=_reject_constant,
+        )
+    except OSError as exc:
+        return f"cannot read {REPOS_FILE} ({exc.strerror or type(exc).__name__})"
+    except (ValueError, RecursionError) as exc:  # ValueError covers bad JSON and bad UTF-8
+        return f"{REPOS_FILE} is not valid JSON ({exc})"
+    repos = cfg.get("repos") if isinstance(cfg, dict) else None
+    if not isinstance(repos, dict):
+        return f'{REPOS_FILE} has no valid "repos" object'
+
+    # One bad entry makes the whole list untrustworthy: it may be a second alias of this repo.
+    for name, entry in repos.items():
+        path = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            return f"alias '{name}' has no valid entry with a path in {REPOS_FILE}"
+        # A missing key still counts as yes for now; a later PR requires an explicit yes or no.
+        if not isinstance(entry.get("external_agents", True), bool):
+            return f"external_agents must be true or false for alias '{name}', not {json.dumps(entry['external_agents'])}"
+
+    alias = task.get("repo")
+    if not isinstance(alias, str) or alias not in repos:
+        return f"the alias is not registered in {REPOS_FILE}"
+    if repos[alias].get("external_agents", True) is False:
+        return "external_agents is false"
+
+    # The alias may have been reassigned since the task was spawned: check the worktree itself.
+    repo_path = Path(os.path.expanduser(repos[alias]["path"]))
+    if not _is_git_root(repo_path):
+        return "the path registered under this alias is not the root of a git repo"
+    wt_common = _git_common_dir(wt)
+    if not (
+        _is_git_root(wt) and _same_dir(wt_common, _git_common_dir(repo_path)) and _is_listed_worktree(repo_path, wt)
+    ):
+        return "the task's worktree does not belong to the repo registered under this alias"
+
+    # The same repo may be registered twice; a "no" under any alias wins.
+    for other, entry in repos.items():
+        if entry.get("external_agents", True) is False and _same_dir(
+            wt_common, _git_common_dir(Path(os.path.expanduser(entry["path"])))
+        ):
+            return f"the same repo is not open to external agents under alias '{other}'"
+    return None
+
+
+class ReviewRefused(Exception):
+    """The repo may not be sent out, so the next reviewer must not start."""
+
+
+class _ReviewGate:
+    """Checks permission again right before each reviewer starts, since a review can take many minutes.
+
+    The first refusal is final for the whole review.
+    """
+
+    def __init__(self, task: dict, wt: Path) -> None:
+        self._task = task
+        self._wt = wt
+        self._lock = threading.Lock()  # codex and cursor start from separate threads
+        self._started: list[str] = []
+        self.refusal: str | None = None
+
+    def check(self, reviewer: str | None = None) -> None:
+        """Raise ReviewRefused, or record `reviewer` as started."""
+        with self._lock:
+            if self.refusal is None:
+                self.refusal = _external_review_refusal(self._task, self._wt)
+            if self.refusal is not None:
+                raise ReviewRefused(self.refusal)
+            if reviewer:
+                self._started.append(reviewer)
+
+    def message(self) -> str:
+        ran = f"Already run: {', '.join(self._started)}." if self._started else "Nothing was sent."
+        return f"Refusing external review of repo '{self._task.get('repo')}': {self.refusal}. {ran}"
 
 
 def _stream_review_process(
@@ -1385,12 +1517,6 @@ def _run_cursor_review(
     review_env: dict[str, str],
     model: str | None = None,
 ) -> tuple[str, Path]:
-    rubric = _load_shared_review_rubric()
-    full_prompt = (
-        f"{rubric}\n\n"
-        "---\n\n"
-        f"{review_prompt}"
-    )
     cmd = [
         cursor_bin,
         "-p",
@@ -1404,7 +1530,7 @@ def _run_cursor_review(
     ]
     if model:
         cmd.extend(["--model", model])
-    cmd.append(full_prompt)
+    cmd.append(review_prompt)
 
     live_log = review_log.with_suffix(".live.log")
     rc, output = _stream_review_process(
@@ -1432,13 +1558,13 @@ def _build_agy_review_prompt(
     issue_line: str,
     brief_text: str,
     extra_section: str,
+    rubric: str,
 ) -> str:
     """Review prompt for agy: rubric inlined, no shell/git instructions, no repo state.
 
     agy has no shell; ext-agent appends the privacy-filtered commit log and diff itself,
     so nothing unfiltered from the worktree (file names, commit subjects) goes in here.
     """
-    rubric = _load_shared_review_rubric()
     return (
         "You are a read-only code reviewer. Apply this rubric and output format:\n\n"
         f"{rubric}\n\n"
@@ -1463,8 +1589,12 @@ def _run_agy_first_check(
     base: str,
     prompt: str,
     review_num: int,
+    gate: _ReviewGate,
 ) -> tuple[str | None, str]:
-    """Run the agy first-check via ext-agent. Returns (text, "") or (None, skip_reason). Never raises."""
+    """Run the agy first-check via ext-agent. Returns (text, "") or (None, skip_reason).
+
+    Raises only ReviewRefused.
+    """
     ext_agent = EXT_AGENT_BIN
     if not (ext_agent.is_file() and os.access(ext_agent, os.X_OK)):
         return None, f"ext-agent not found at {ext_agent}"
@@ -1485,6 +1615,7 @@ def _run_agy_first_check(
             "-t", str(AGY_FIRST_CHECK_TIMEOUT_S),
             "-f", prompt_path,
         ]
+        gate.check("agy")
         try:
             res = subprocess.run(
                 cmd,
@@ -1521,6 +1652,8 @@ def _run_agy_first_check(
         if not text:
             return None, f"empty answer file {answer_path}"
         return text, ""
+    except ReviewRefused:
+        raise
     except Exception as exc:  # the first-check must never break the Codex review
         return None, f"unexpected error: {exc}"
     finally:
@@ -1550,8 +1683,10 @@ def _agy_first_check_step(
     issue_line: str,
     brief_text: str,
     extra_section: str,
+    rubric: str,
+    gate: _ReviewGate,
 ) -> None:
-    """Whole agy first-check (prompt, run, copy, ledger, output). Never raises.
+    """Whole agy first-check (prompt, run, copy, ledger, output). Raises only ReviewRefused.
 
     Any failure before the review is saved is one `WARN agy first-check skipped:` line.
     """
@@ -1561,8 +1696,10 @@ def _agy_first_check_step(
             print("WARN agy first-check skipped: cannot resolve worktree HEAD", file=sys.stderr)
             return
         agy_log = LOGS_DIR / f"{task_id}-review-agy-{review_num}.md"
-        agy_prompt = _build_agy_review_prompt(task_id, task, base, head_sha, issue_line, brief_text, extra_section)
-        agy_text, skip_reason = _run_agy_first_check(task_id, wt, base, agy_prompt, review_num)
+        agy_prompt = _build_agy_review_prompt(
+            task_id, task, base, head_sha, issue_line, brief_text, extra_section, rubric
+        )
+        agy_text, skip_reason = _run_agy_first_check(task_id, wt, base, agy_prompt, review_num, gate)
         if agy_text is None:
             print(f"WARN agy first-check skipped: {_one_line(skip_reason)}", file=sys.stderr)
             return
@@ -1601,6 +1738,8 @@ def _agy_first_check_step(
         print("=== AGY FIRST-CHECK ===")
         print(agy_text)
         print(f"\n[review saved: {agy_log}]\n", flush=True)
+    except ReviewRefused:
+        raise
     except Exception as exc:
         try:
             print(f"WARN agy first-check skipped: {type(exc).__name__}: {_one_line(exc)}", file=sys.stderr)
@@ -1617,6 +1756,16 @@ def cmd_review(args: argparse.Namespace) -> None:
     wt = Path(task["worktree"])
     if not wt.exists():
         sys.exit(f"Worktree missing: {wt}")
+
+    # Git and the reviewers must look at the worktree itself, never at a repo named in the environment.
+    for var in GIT_REDIRECT_VARS:
+        os.environ.pop(var, None)
+    gate = _ReviewGate(task, wt)
+    try:
+        gate.check()
+    except ReviewRefused:
+        sys.exit(gate.message())
+    rubric = _load_review_rubric()
 
     reviewer = args.reviewer
     need_codex = reviewer in ("codex", "both")
@@ -1637,8 +1786,12 @@ def cmd_review(args: argparse.Namespace) -> None:
     if not diff_res.stdout.strip():
         sys.exit(f"Empty diff for {args.task_id}: git diff {base}...HEAD has no changes to review.")
 
-    status_short = run(["git", "status", "--short"], cwd=wt, check=False).stdout.strip()
-    commits = run(["git", "log", f"{base}..HEAD", "--oneline"], cwd=wt, check=False).stdout.strip()
+    # Explicit format: the user's git config could add local ref names, notes or signatures to the prompt.
+    commits = run(
+        ["git", "log", "--format=%h %s", "--no-decorate", "--no-notes", "--no-show-signature", "--no-color", f"{base}..HEAD"],
+        cwd=wt,
+        check=False,
+    ).stdout.strip()
 
     issue_line = f"Issue: #{task['issue']}\n" if task.get("issue") else ""
     brief_text = task.get("brief") or "(no task brief recorded in ledger)"
@@ -1648,15 +1801,17 @@ def cmd_review(args: argparse.Namespace) -> None:
         if extra_text:
             extra_section = f"\nAdditional Review Instructions:\n{extra_text}\n"
 
+    # No working tree status here: untracked file names are private local text.
     review_prompt = (
-        "Review the changes on this branch strictly in read-only mode using the rubric and output format in ~/.codex/AGENTS.md.\n"
+        f"{rubric}\n\n"
+        "---\n\n"
+        "Review the changes on this branch strictly in read-only mode using the rubric and output format above.\n"
         f"Task ID: {args.task_id}\n"
         f"Repo: {task['repo']}\n"
         f"Branch: {task['branch']} (base: {base})\n"
         f"{issue_line}\n"
         f"Task Brief:\n{brief_text}\n\n"
-        f"Commits ({base}..HEAD):\n{commits or '(none)'}\n\n"
-        f"Working Tree Status (git status --short):\n{status_short or '(clean)'}\n"
+        f"Commits ({base}..HEAD):\n{commits or '(none)'}\n"
         f"{extra_section}\n"
         f"Inspect `git diff {base}...HEAD` and any relevant files in this worktree to verify spec compliance, "
         "correctness, edge cases, architecture, and attribution hygiene. Do not attempt any edits or mutating commands.\n"
@@ -1672,9 +1827,12 @@ def cmd_review(args: argparse.Namespace) -> None:
 
     # agy first-check: runs blind, before any Codex job. Cursor alone is the Codex fallback, so no agy there.
     if need_codex:
-        _agy_first_check_step(
-            args.task_id, task, wt, base, review_num, issue_line, brief_text, extra_section
-        )
+        try:
+            _agy_first_check_step(
+                args.task_id, task, wt, base, review_num, issue_line, brief_text, extra_section, rubric, gate
+            )
+        except ReviewRefused:
+            sys.exit(gate.message())
 
     review_env = os.environ.copy()
     review_env.pop("TMUX", None)
@@ -1682,28 +1840,35 @@ def cmd_review(args: argparse.Namespace) -> None:
     results: dict[str, tuple[str, Path]] = {}
     errors: list[str] = []
 
-    if reviewer == "codex":
+    def _codex() -> tuple[str, Path]:
         assert codex_bin is not None
-        try:
-            results["codex"] = _run_codex_review(codex_bin, wt, review_prompt, codex_log, review_env, args.model)
-        except RuntimeError as exc:
-            sys.exit(str(exc))
-    elif reviewer == "cursor":
+        gate.check("codex")
+        return _run_codex_review(codex_bin, wt, review_prompt, codex_log, review_env, args.model)
+
+    def _cursor() -> tuple[str, Path]:
         assert cursor_bin is not None
+        gate.check("cursor")
+        return _run_cursor_review(cursor_bin, wt, review_prompt, cursor_log, review_env, args.model)
+
+    if reviewer != "both":
         try:
-            results["cursor"] = _run_cursor_review(cursor_bin, wt, review_prompt, cursor_log, review_env, args.model)
+            results[reviewer] = _codex() if reviewer == "codex" else _cursor()
+        except ReviewRefused:
+            sys.exit(gate.message())
         except RuntimeError as exc:
             sys.exit(str(exc))
     else:
-        assert codex_bin is not None and cursor_bin is not None
         with ThreadPoolExecutor(max_workers=2) as pool:
-            fut_codex = pool.submit(_run_codex_review, codex_bin, wt, review_prompt, codex_log, review_env, args.model)
-            fut_cursor = pool.submit(_run_cursor_review, cursor_bin, wt, review_prompt, cursor_log, review_env, args.model)
-            for name, fut in (("codex", fut_codex), ("cursor", fut_cursor)):
+            futures = {"codex": pool.submit(_codex), "cursor": pool.submit(_cursor)}
+            for name, fut in futures.items():
                 try:
                     results[name] = fut.result()
+                except ReviewRefused:
+                    pass  # reported once below, when it is known which reviewers ran
                 except RuntimeError as exc:
                     errors.append(str(exc))
+        if gate.refusal:
+            errors.append(gate.message())
 
     if results:
         saved_logs = {name: str(path) for name, (_, path) in results.items()}
