@@ -15,13 +15,13 @@ The orchestrator ran as `agy` in a dedicated tmux window, dispatching headless C
 3. **Rule-based Context Guard.** Every child task ends with a footer instructing it to stop at ~28% context, commit WIP and emit a HANDOFF block. The orchestrator relays to a fresh child (new worktree, `git merge --ff-only` onto the previous branch), max 3 relays, then pauses.
 4. **Shared config.** T3 runs agy with its own config root (`~/.t3/userdata/providers/antigravity/<id>/config`). `GEMINI.md`, `hooks.json`, `plugins/` and `skills/` there are symlinks to `~/.gemini`; `config.json` is a copy of `~/.gemini/config/config.json` (copied, not linked, so T3 can't overwrite the main file).
 5. **Notifications and mobile.** T3 Code notifications and T3 remote access replace Moshi pushes, `moshi-hook` job rows and tmux popups. `~/.local/bin/agent-notify` is reduced to a hook shim that returns the expected hook response.
-6. **Archive.** `bin/orch`, `bin/orch-hud`, `state/ledger.json` and `state/model_windows.json` moved to `archive/pre-t3/`. The command-deck daemon is uninstalled. Pre-migration copies of every edited file are in `state/pre-t3-backup-20261210/`.
+6. **Archive.** `bin/orch`, `bin/orch-hud`, `state/ledger.json` and `state/model_windows.json` moved to `archive/pre-t3/`. The old dashboard daemon is uninstalled. Pre-migration copies of every edited file are in `state/pre-t3-backup-20261210/`.
 
 ## Consequences
 
 - Workers are visible as T3 threads instead of headless processes.
 - Lost: hard enforcement of the context ceiling (now instruction-based), the task ledger (GitHub Issues + T3 `taskId`s instead), and sandbox-enforced read-only reviewers (now instruction + approval-required pauses).
-- `diffgate` falls back to "ask" when its TUI isn't running, so agy's own edits go through T3's approval prompt.
+- The diff-approval hook falls back to "ask" when its TUI isn't running, so agy's own edits go through T3's approval prompt.
 - To verify once agy has quota: agy-in-T3 loads GEMINI.md, skills and hooks through the links; and whether T3's Codex children respect `~/.codex/config.toml` (`sandbox_mode = "read-only"`).
 - If a T3 update recreates the provider config folder, the links must be redone.
 

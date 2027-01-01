@@ -6,7 +6,7 @@
 - **Amended by ADR 0018** (2027-01-01): the Codex prompt now carries the rubric inline and no working tree status (decision 1).
 
 ## Context
-ADR 0014 kept agy out of code review: Codex reviewed, Cursor was the fallback, CodeRabbit ran last on correctness-core code. Each review therefore came from one model family. Tanush wants as much cross-model coverage as possible, and the Gemini quota behind agy has room to spare.
+ADR 0014 kept agy out of code review: Codex reviewed, Cursor was the fallback, CodeRabbit ran last on correctness-core code. Each review therefore came from one model family. The owner wants as much cross-model coverage as possible, and the Gemini quota behind agy has room to spare.
 
 ## Decision
 1. **agy runs first, blind.** Before every Codex job, both through `ext-agent` and in `orch review`, agy reviews the same change on its own. It never sees Codex output, and Codex never sees agy output; the Codex prompt is unchanged.

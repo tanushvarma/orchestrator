@@ -42,14 +42,14 @@ def test_fallback_title_takes_first_words():
 
 
 def test_session_name_uses_middle_dot():
-    assert orch.session_name("casmi", "flaky login test") == "casmi · flaky login test"
+    assert orch.session_name("demo", "flaky login test") == "demo · flaky login test"
 
 
 def test_build_bg_cmd_shape():
-    cmd = orch.build_bg_cmd("claude", "casmi · t", "do the thing")
+    cmd = orch.build_bg_cmd("claude", "demo · t", "do the thing")
     assert cmd[0] == "claude"
     assert "--bg" in cmd
-    assert cmd[cmd.index("--name") + 1] == "casmi · t"
+    assert cmd[cmd.index("--name") + 1] == "demo · t"
     assert cmd[-2:] == ["--", "do the thing"]
 
 
