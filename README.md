@@ -133,7 +133,7 @@ bin/orch cleanup demo-say-hello
 | Tool | What it does |
 | --- | --- |
 | `bin/agentboard` | Live view of token use and plan limits for Claude Code, Codex, agy and the local model. |
-| `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. The 300k message points to `~/.claude/skills/handoff/SKILL.md`, which isn't in this repo yet. |
+| `bin/context-guard` | A Claude Code hook that warns a session at 200k tokens and tells it to hand off at 300k. You add it to your own Claude settings. The 300k message points to `~/.claude/skills/handoff/SKILL.md`; until `orch setup` exists, copy [skills/handoff](skills/handoff/) there yourself. |
 | `bin/ask-local` | Sends a prompt to a local llama.cpp model from `local-models.json`, or opens a full-screen chat, so agents and scripts can do small text jobs offline. |
 | `bin/gemini-app` | Runs several chats in the Gemini Mac app in parallel. See [docs/gemini-app.md](docs/gemini-app.md). |
 | `bin/focus` | A pomodoro timer for the tmux status bar. Adds finished focus periods to a daily Markdown note. |
@@ -165,13 +165,13 @@ Planned, not built yet. Progress is in [issue #18](../../issues/18).
 - `orch setup` and `orch doctor`, to install everything and check it
 - a choice of permission mode for workers
 - Claude as a fallback reviewer
-- `ext-agent` and the owner's rules and skills in this repo
+- `ext-agent` in this repo
 - support for Herder and T3 Code
 - helper agents
 
 ## Lanes and tracks
 
-Bigger changes get more checks. These are the owner's working rules ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)). `orch` doesn't enforce them.
+Bigger changes get more checks. These are the owner's working rules ([ADR 0015](docs/adr/0015-rule-layering-build-policy-and-lanes.md)). `orch` doesn't enforce them. The full text is in [`rules/`](rules/) and [`skills/`](skills/README.md); nothing installs or loads those files yet.
 
 | Lane or track | When | Steps |
 | --- | --- | --- |
@@ -223,4 +223,4 @@ If a finding is in a commit that can't be rewritten and you accept it, add `<ful
 
 MIT. See [LICENSE](LICENSE).
 
-The skills in [skills/vendor](skills/vendor/README.md) keep their own licences.
+The skills in [skills/vendor](skills/vendor/README.md) keep their own licences, and two in [skills](skills/README.md#credits) hold some MIT-licensed text by others.
