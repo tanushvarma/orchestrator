@@ -30,3 +30,27 @@ The review changes (the "no" in 3, and 8) ship with this ADR. The rest lands in 
 - The published rubric is the only copy; if it is missing, review stops.
 - **Known limit:** Codex CLI may still load its own global `AGENTS.md`. `orch` no longer reads or points to that file, but does not stop Codex from doing so.
 - **Known limit:** the prompt no longer lists untracked files, but a reviewer with read access to the worktree can still open them.
+
+## Amendment 2027-01-01: where config and state live
+This fills in decision 2. All tools ask one module, `lib/orch_paths.py`, so two tools can never use different ledgers. Nothing is moved yet.
+
+| | New place | Old place (in the repo's main checkout) | Variable | File that decides |
+| --- | --- | --- | --- | --- |
+| Config | `~/.config/orchestrator/` | `repos.json` | `ORCH_CONFIG_DIR` | `repos.json` |
+| State | `~/.local/state/orchestrator/` | `state/` | `ORCH_STATE_DIR` | `ledger.json` |
+
+Config and state are chosen separately, by the first rule that fits:
+
+1. **The variable is set and not empty:** use that folder and compare nothing. `~` is expanded; a relative path is an error.
+2. **The file is in one place:** use that place.
+3. **The file is in both places:** if it is the same file (through a symlink, say), use the new place. If not, refuse and name both, even when the contents match, because the first write would make them differ.
+4. **The file is in neither place:** state uses the new folder if it exists, else the old one if it exists, else the new one. Config uses the new folder.
+
+Also:
+
+- **Broken is not missing.** An unreadable file or a broken link is an error. Skipping it could pick another ledger, or a repo list with other privacy settings.
+- **Worktrees:** in a linked git worktree, the old place is in the main checkout. Git variables such as `GIT_DIR` don't change that. A worktree whose main checkout can't be found needs the variables.
+- **Code files** (the rubric, the dashboard, the shipped `local-models.json`) come from the tool's own checkout. A `local-models.json` in the new config folder, or in `ORCH_CONFIG_DIR`, replaces the shipped one.
+- **Looking creates nothing.** Folders are made on the first write, readable only by the user.
+- **A tool's own setting still wins for that tool:** `AGENTBOARD_LEDGER`, `AGENTBOARD_LOCAL_ROOT`, `LOCAL_LLM_REGISTRY`.
+- **The focus timer keeps running during a conflict.** It uses the ledger only to label sessions, so it shows the problem and carries on.

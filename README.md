@@ -55,16 +55,17 @@ You need the first four items under [Requirements](#requirements). Run `claude` 
 ```bash
 git clone https://github.com/tanushvarma/orchestrator.git
 cd orchestrator
-cp repos.example.json repos.json   # list the repos the orchestrator manages
+mkdir -p ~/.config/orchestrator
+cp repos.example.json ~/.config/orchestrator/repos.json   # the repos the orchestrator manages
 bin/orch --help
 ```
 
-**2. Add a repo.** Edit the `demo` entry in `repos.json`. Write the full path: `~` doesn't work here yet.
+**2. Add a repo.** Edit the `demo` entry in `~/.config/orchestrator/repos.json`. `path` can be a full path or start with `~/`.
 
 ```json
 "demo": {
   "name": "demo-project",
-  "path": "/full/path/to/demo-project",
+  "path": "~/Workspace/demo-project",
   "github": "your-user/demo-project",
   "default_branch": "main",
   "test_cmd": "pytest -q",
@@ -103,7 +104,16 @@ Without `--open`, `orch merge` opens the PR **and merges it**. Then it deletes t
 bin/orch cleanup demo-say-hello
 ```
 
-`repos.json` and `state/` (the task list, logs and handoff notes) stay on your machine and are git-ignored.
+### Where your files live
+
+| What | Folder | To use another folder, set |
+| --- | --- | --- |
+| Config: `repos.json`, and your own `local-models.json` if you want one | `~/.config/orchestrator/` | `ORCH_CONFIG_DIR` |
+| State: the task list, logs and handoff notes | `~/.local/state/orchestrator/` | `ORCH_STATE_DIR` |
+
+Both stay on your machine. The variables take a full path or one that starts with `~/`.
+
+**Older setups keep working.** If `repos.json` or `state/` is still in the repo folder, the tools use it there. If both places have their own `repos.json` or their own task list, every tool that needs it stops and names the two files. Keep one of them, or set the variable. The full rules are in [ADR 0018](docs/adr/0018-publish-the-complete-harness.md#amendment-2027-01-01-where-config-and-state-live).
 
 ## Safety and cost
 
