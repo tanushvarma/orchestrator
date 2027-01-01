@@ -24,3 +24,12 @@ Fetches run in one background thread per provider; the 2s render reads last-know
 - The Claude endpoint is undocumented and may change; the parser ignores unknown keys and a break shows as "n/a", not a crash.
 - Reading the keychain token is a new secret-handling surface, kept to one function with tests that use fake tokens only.
 - Cursor stays blank until it ships an official usage API.
+
+## Amendment: Gemini web app (2027-01-01)
+
+Gemini jobs now run on gemini.google.com through Claude in Chrome, on a quota pool separate from agy's. Google has no usage API for it, so its usage page is the official source.
+
+- agentboard never opens the page. After a Gemini web job, the Claude session saves the page's text unchanged to `~/.claude/ext-agents/gemini-web-usage.txt`; the file's modification time is the reading time. Without that file the row shows "n/a".
+- "Current usage" goes in the 5h column and "Weekly limit" in the weekly one. Reset times on the page are local and have no year.
+- The reading is only as new as the last Gemini web job, so the row shows its age. A window shows "—" once its reset has passed, or if its reset time can't be read.
+- Cursor is still not scraped.

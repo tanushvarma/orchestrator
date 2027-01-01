@@ -64,8 +64,6 @@ os.environ.update(
     HOME=f"{_session.name}/home",
     ORCH_CONFIG_DIR=f"{_session.name}/config",
     ORCH_STATE_DIR=f"{_session.name}/state",
-    # Build caches only: gemini-app would otherwise compile again for every test.
-    XDG_CACHE_HOME=os.environ.get("XDG_CACHE_HOME") or f"{REAL_HOME}/.cache",
 )
 os.mkdir(os.environ["HOME"])
 sys.addaudithook(_guard)
