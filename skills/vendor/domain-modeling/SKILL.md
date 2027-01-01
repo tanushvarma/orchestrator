@@ -65,6 +65,8 @@ When a term is resolved, update `GLOSSARY.md` right there. Don't batch these up:
 
 ### Offer ADRs sparingly
 
+The project's own ADR rules come first where they exist, for example in a `build-policy` skill.
+
 Only offer to create an ADR when all three are true:
 
 1. **Hard to reverse**: the cost of changing your mind later is meaningful
