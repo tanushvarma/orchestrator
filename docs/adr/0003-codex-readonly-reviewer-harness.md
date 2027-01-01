@@ -2,6 +2,7 @@
 
 - **Status:** Amended by ADR 0007 (2026-12-10) — rubric kept, `orch review` retired
 - **Date:** 2026-12-03
+- **Amended by ADR 0018** (2027-01-01): the rubric lives in `rules/review.md`, and the prompt no longer includes the working tree status.
 
 ## Context
 

@@ -3,6 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-13
 - **Supersedes:** the "agy never reviews code" sentence of ADR 0014 (decision 2).
+- **Amended by ADR 0018** (2027-01-01): the Codex prompt now carries the rubric inline and no working tree status (decision 1).
 
 ## Context
 ADR 0014 kept agy out of code review: Codex reviewed, Cursor was the fallback, CodeRabbit ran last on correctness-core code. Each review therefore came from one model family. Tanush wants as much cross-model coverage as possible, and the Gemini quota behind agy has room to spare.

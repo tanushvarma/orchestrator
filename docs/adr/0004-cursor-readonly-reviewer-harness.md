@@ -2,6 +2,7 @@
 
 - **Status:** Amended by ADR 0007 (2026-12-10) — rubric kept, `orch review` retired; partly superseded by 0015 (tiered review)
 - **Date:** 2026-12-03
+- **Amended by ADR 0018** (2027-01-01): the rubric lives in `rules/review.md`, with no inline fallback.
 
 ## Context
 
