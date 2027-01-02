@@ -327,11 +327,11 @@ def test_lookups_create_nothing(hub, tool, old_folder):
 
 
 # ------------------------------------------------------------------ writing
-def _fake_claude(hub, step="pass"):
-    """A worker that reports some tokens, runs `step`, and finishes."""
+def _fake_claude(hub, step="pass", first="pass"):
+    """A worker that runs `first`, reports some tokens, runs `step`, and finishes."""
     fake = hub.tmp / "fake-claude"
     usage = {"input_tokens": 50, "output_tokens": 1}
-    fake.write_text(f"#!{sys.executable}\nimport json, os\n"
+    fake.write_text(f"#!{sys.executable}\nimport json, os\n{first}\n"
                     f"print(json.dumps({{'type': 'assistant', 'session_id': 'sid-fake', "
                     f"'message': {{'model': 'claude-x', 'usage': {usage!r}, 'content': []}}}}), flush=True)\n{step}\n"
                     "print(json.dumps({'type': 'result', 'session_id': 'sid-fake', 'result': 'WORKER-RESULT'}))\n")
@@ -613,7 +613,8 @@ def test_a_ledger_that_vanishes_is_not_started_again(hub, how):
         "broken link": f"os.remove({str(ledger)!r}); os.symlink({str(away)!r}, {str(ledger)!r})",
         "working link": f"os.rename({str(ledger)!r}, {str(away)!r}); os.symlink({str(away)!r}, {str(ledger)!r})",
     }
-    env = _fake_claude(hub, steps[how])
+    # Before the first report: orch saves that one at once, and could put the ledger back.
+    env = _fake_claude(hub, first=steps[how])
     res = hub.run("orch", "spawn", "demo", "s", "--brief", "go", env=env)
     assert res.returncode == 1 and "Traceback" not in res.stderr, res.stderr
     assert "WORKER-RESULT" in res.stdout and str(hub.home / "demo" / ".worktrees" / "s") in res.stdout
