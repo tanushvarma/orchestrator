@@ -88,10 +88,10 @@ def orch_parser() -> argparse.ArgumentParser:
 
 
 def ask_local_options() -> set[str]:
-    """What main() in bin/ask-local compares its arguments with. Other flags in that file are llama-server's."""
+    """What main() and _main() in bin/ask-local compare the arguments with. Other flags in that file are llama-server's."""
     tree = ast.parse((BIN / "ask-local").read_text(encoding="utf-8"))
-    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
-    compared = [n for n in ast.walk(main) if isinstance(n, ast.Compare) and ast.unparse(n.left).startswith("argv[")]
+    mains = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("main", "_main")]
+    compared = [n for m in mains for n in ast.walk(m) if isinstance(n, ast.Compare) and ast.unparse(n.left).startswith("argv[")]
     found = {c.value for n in compared for side in n.comparators for c in ast.walk(side) if isinstance(c, ast.Constant)}
     return {f for f in found if isinstance(f, str) and f.startswith("-")} - {"--idle-watch"}  # internal
 
