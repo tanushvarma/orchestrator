@@ -47,8 +47,6 @@ LICENCES = {
     HL: "5f13c18ea00ea5c1384f41745feeca774079164f7f59a92e4ac0899ad217b26f",
 }
 ONLY_WHEN_ASKED = {"diagnosing-bugs"}
-# Skills a text may name that are not in this repo; each mention says "where they exist".
-OPTIONAL_SKILLS = {"build-policy"}
 
 MARKDOWN = MarkdownIt("commonmark").enable("table")
 # macOS has Ruby, and the test command has no YAML parser.
@@ -102,7 +100,7 @@ def check_links(root: Path, page: Path, allowed: list[Path]):
 
 def check_skill_names(root: Path, page: Path):
     """A skill it sends the reader to must be here. Only the two phrasings that always mean a skill count."""
-    skills = {p.parent.name for p in (root / "skills").rglob("SKILL.md")} | OPTIONAL_SKILLS
+    skills = {p.parent.name for p in (root / "skills").rglob("SKILL.md")}
     name = page.relative_to(root)
     for parts in inline_tokens(page.read_text(encoding="utf-8")):
         for part, after in zip(parts, [*parts[1:], None]):
