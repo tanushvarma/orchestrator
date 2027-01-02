@@ -28,7 +28,7 @@ Never ask the user for a fact you can look up. Send fact-finding to Codex `-j qa
 Write no code files during grilling, not even small probe scripts. If a fact can only be found by running code, add it to the plan as an open item.
 
 ## Docs, with permission
-Glossary and ADR edits are allowed during grilling, but ask before the first doc write of a session. After that, write them as decisions settle; don't batch them up.
+Glossary and ADR edits are allowed during grilling. Show each one and get the user's OK before writing it. Propose them as decisions settle; don't batch them up.
 - **Glossary** (`GLOSSARY.md` at the repo root, or the one `GLOSSARY-MAP.md` points to): call out a term that conflicts with the glossary immediately; propose one precise canonical term for a vague or overloaded one; stress-test relationships with concrete edge-case scenarios; check stated behavior against the code and surface contradictions. The glossary holds definitions only, never implementation details. Format: Read `~/.claude/skills/domain-modeling/GLOSSARY-FORMAT.md`.
 - **ADR** (`docs/adr/NNNN-slug.md`): only when the decision is hard to reverse, surprising without context **and** the result of a real trade-off. Format: Read `~/.claude/skills/domain-modeling/ADR-FORMAT.md`.
 - Create these files lazily, when there is something to write.

@@ -16,7 +16,7 @@ Gemini at gemini.google.com has its own token pool, separate from agy's. Measure
 5. Find the "Send message" button after inserting the text, because it moves, and click it. Once the reply has started, note the chat's URL from the tab list, so a follow-up can reopen it.
 
 ## Read
-The reply is complete when the Stop button is gone and the text ends with END-OF-ANSWER. No text while Stop is showing is normal: Neon High can think for a minute or more first. To wait, run `sleep 600` in the background and check when notified.
+The reply is complete when the Stop button is gone and the text ends with END-OF-ANSWER. No text while Stop is showing is normal: Neon High can think for a minute or more first. To wait, run `sleep 120` in the background and check when notified: an answer takes 5 to 8 minutes, so this is an exception to the 10-minute rule on polling.
 ```js
 const t = [...document.querySelectorAll('model-response .markdown')].at(-1)?.innerText || '';
 ({stop: !!document.querySelector('button[aria-label*="Stop" i]'), len: t.length, parts: t.match(/[\s\S]{1,900}/g)})

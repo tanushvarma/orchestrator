@@ -28,7 +28,7 @@ Switching models (`-m`, `--start`): if another model is loaded, the call waits f
 
 ## Handoff to local chat
 
-Trigger: the user asks to "write that up for local" / hand a stuck problem (refusal, rate limit, private material) to the local model.
+Trigger: the user asks to "write that up for local" / hand a stuck problem (rate limit, private material) to the local model.
 
 1. Write a self-contained brief, ~1.5k tokens max: the goal; all needed context pasted inline (the local model cannot read files or skills); what was tried; the exact question.
 2. Pipe it with the command below. It previews in the user's chat transcript and is never auto-sent (Enter sends it, typing replaces it); a stderr warning means no chat is running yet (still exit 0).
