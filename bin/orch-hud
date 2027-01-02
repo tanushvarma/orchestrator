@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -28,8 +29,17 @@ from textual.reactive import reactive
 from textual.widgets import Input, Static
 
 HUB_DIR = Path(__file__).resolve().parent.parent
-REPOS_FILE = HUB_DIR / "repos.json"
-STATE_DIR = HUB_DIR / "state"
+sys.path.insert(0, str(HUB_DIR / "lib"))
+import orch_paths  # noqa: E402
+
+PATH_ERROR: str | None = None  # main() shows it instead of starting
+try:
+    CONFIG_DIR, STATE_DIR = orch_paths.config_dir(), orch_paths.state_dir()
+except orch_paths.PathError as exc:
+    CONFIG_DIR = STATE_DIR = orch_paths.UNRESOLVED
+    PATH_ERROR = str(exc)
+
+REPOS_FILE = CONFIG_DIR / "repos.json"
 LOGS_DIR = STATE_DIR / "logs"
 LEDGER_FILE = STATE_DIR / "ledger.json"
 AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
@@ -762,7 +772,7 @@ def discover_local_agents(
     budget: int = DEFAULT_CONTEXT_BUDGET_TOKENS,
     warn: int = DEFAULT_CONTEXT_WARN_TOKENS,
 ) -> list[AgentEntry]:
-    """ask-local runs: state/local/runs/<run_id>.jsonl holds one start and one end record."""
+    """ask-local runs: local/runs/<run_id>.jsonl in the state folder holds one start and one end record."""
     now = time.time()
     candidates: list[tuple[float, Path]] = []
     try:
@@ -2527,6 +2537,8 @@ def main() -> None:
         description="Transparent RPG party-card TUI dashboard for AGY subagents, Claude Code workers, and reviewers.",
     )
     parser.parse_args()
+    if PATH_ERROR:
+        sys.exit(f"orch-hud: {PATH_ERROR}")
     OrchHudApp().run()
 
 
